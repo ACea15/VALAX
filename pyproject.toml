@@ -30,6 +30,10 @@ docs = [
     "mkdocs",
     "mkdocs-material",
     "mkdocstrings[python]",
+    # Build-time figures: markdown-exec runs ```python exec="on"``` blocks
+    # during `mkdocs build`; plotly renders interactive charts in the browser.
+    "markdown-exec",
+    "plotly",
 ]
 # Holiday reference data, consulted *offline* by
 # scripts/generate_holiday_tables.py and by the regeneration test in

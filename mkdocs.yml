@@ -28,6 +28,8 @@ markdown_extensions:
       generic: true
   - admonition
   - pymdownx.details
+  - pymdownx.tabbed:            # markdown-exec's source/result tabs
+      alternate_style: true
   - attr_list
   - tables
   - toc:
@@ -41,6 +43,11 @@ extra_javascript:
 
 plugins:
   - search
+  # Runs ```python exec="on"``` blocks at build time and inlines their output
+  # (e.g. a plotly figure as HTML), so figures are regenerated from the current
+  # code on every build and a failing block fails `mkdocs build --strict`.
+  # Keep these blocks fast: they run on every build / `mkdocs serve` reload.
+  - markdown-exec
   - mkdocstrings:
       default_handler: python
       handlers:
