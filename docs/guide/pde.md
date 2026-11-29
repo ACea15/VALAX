@@ -183,6 +183,95 @@ config = PDEConfig(n_spot=400, n_time=400, exercise=Exercise.AMERICAN)
 result = pde_price_dispatch(american_option, bs_model, config, spot=spot)
 ```
 
+#### Seeing it: the American put and its exercise boundary
+
+One penalty solve gives the American value at every node of the grid, not just
+at today's spot. Solving for 25 times to expiry on a shared grid (strike 100,
+25% vol, 6% rate) gives the value surface on the left; the amber line marks the
+**exercise boundary** $S^*(\tau)$, below which the put is worth exactly its
+intrinsic value $K - S$ and should be exercised. On the right, the boundary
+itself: it starts just below the strike at expiry and falls as time to expiry
+grows, because a longer option has more time value to give up by exercising.
+The steps in it are the grid spacing. At one year the early-exercise premium is
+about 0.6 on a European value of 7.0.
+
+```python exec="on" html="on" source="tabbed-right" title="american_boundary_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, cached, render
+
+
+@cached
+def american_put():
+    import jax.numpy as jnp
+
+    from valax.instruments.options import EuropeanOption
+    from valax.models import BlackScholesModel
+    from valax.pricing.analytic.black_scholes import black_scholes_price
+    from valax.pricing.pde.boundary import american_boundary
+    from valax.pricing.pde.coefficients import bs_operator
+    from valax.pricing.pde.config import PDEConfig
+    from valax.pricing.pde.exercise import penalty_solver
+    from valax.pricing.pde.grids import uniform_log_spot_grid
+    from valax.pricing.pde.schemes import solve_backward_1d, theta_for_scheme
+    from valax.pricing.pde.terminal import intrinsic_payoff
+
+    K, spot, vol, r = jnp.array(100.0), jnp.array(100.0), jnp.array(0.25), jnp.array(0.06)
+    model = BlackScholesModel(vol=vol, rate=r, dividend=jnp.array(0.0))
+    config = PDEConfig(n_spot=400, n_time=200)
+
+    # The layers of the AmericanOption recipe, on one grid shared by every expiry.
+    grid = uniform_log_spot_grid(spot, vol, jnp.array(1.0), n=config.n_spot, half_width=config.spot_range)
+    operator, boundary = bs_operator(model, grid), american_boundary(grid, K, False)
+    payoff = intrinsic_payoff(grid, K, False)
+    solver = penalty_solver(payoff, config.penalty_rho, config.penalty_iters)
+    taus = jnp.linspace(0.04, 1.0, 25)
+    values = jnp.stack([
+        solve_backward_1d(operator, boundary, payoff, expiry=tau, n_time=config.n_time,
+                          theta=theta_for_scheme(config.scheme),
+                          rannacher_steps=config.rannacher_steps, solver_fn=solver)
+        for tau in taus])
+
+    S = jnp.exp(grid.nodes)
+    exercise = (payoff > 0) & (values - payoff < 1e-4 * K)   # in the money and at intrinsic
+    idx = jnp.arange(S.shape[0])
+    european = black_scholes_price(EuropeanOption(strike=K, expiry=jnp.array(1.0), is_call=False),
+                                   spot, vol, r, jnp.array(0.0))
+    return dict(S=S, taus=taus, values=values, payoff=payoff,
+                boundary=jnp.stack([S[jnp.where(e, idx, 0).max()] for e in exercise]),
+                american=jnp.interp(spot, S, values[-1]), european=european)
+
+
+d = american_put()
+# Self-checks: never below intrinsic; boundary below the strike and falling with
+# time to expiry; early exercise is worth something.
+assert (d["values"] - d["payoff"]).min() > -1e-6
+assert d["boundary"].max() < 100 and d["boundary"][-1] < d["boundary"][0]
+assert d["american"] > d["european"]
+
+window = (d["S"] > 50) & (d["S"] < 150)
+S, taus = d["S"][window], d["taus"]
+V = d["values"][:, window]
+z_boundary = 100 - d["boundary"]                          # on the surface: V = K - S*
+fig = make_subplots(rows=1, cols=2, column_widths=[0.6, 0.4], horizontal_spacing=0.06,
+                    specs=[[{"type": "scene"}, {"type": "xy"}]],
+                    subplot_titles=["American put value V(S, τ)", "exercise boundary S*(τ)"])
+fig.add_surface(x=S, y=taus, z=V, colorscale="Viridis", showscale=False, opacity=0.95,
+                hovertemplate="S %{x:.1f}<br>τ %{y:.2f}<br>V %{z:.2f}<extra></extra>", row=1, col=1)
+fig.add_scatter3d(x=d["boundary"], y=taus, z=z_boundary, mode="lines", name="exercise boundary",
+                  line=dict(color=ACCENT, width=6), row=1, col=1)
+fig.add_scatter(x=taus, y=d["boundary"], line_shape="hv", line=dict(color=ACCENT, width=2.5),
+                name="S*(τ)", showlegend=False, row=1, col=2)
+fig.add_hline(y=100, line=dict(color="rgba(255,255,255,0.3)", dash="dot"),
+              annotation_text="strike", row=1, col=2)
+fig.update_layout(scene=dict(xaxis_title="spot S", yaxis_title="time to expiry τ", zaxis_title="V",
+                             camera=dict(eye=dict(x=1.5, y=-1.5, z=0.9))),
+                  showlegend=False, margin=dict(t=40))
+fig.update_xaxes(title_text="time to expiry τ (years)", row=1, col=2)
+fig.update_yaxes(title_text="spot", row=1, col=2)
+print(render(fig, height=480))
+```
+
 ### 5.4 Stochastic volatility (2-D ADI)
 
 For Heston and (local-)stochastic vol, the price solves a 2-D backward PDE on a

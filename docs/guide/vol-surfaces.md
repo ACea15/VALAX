@@ -348,6 +348,101 @@ cap_price_from_strip(caps[2], strip, ois, sofr3m)
 
 **A failed bucket is NaN.** If a bucket's root-find fails (an infeasible or missing quote), its vol is set to NaN — traced, `jnp.where(converged, vol, nan)`, so a converged strip and its gradients are untouched — and, the strip being triangular, every later bucket fails with it. `result.failed_labels()` lists them all and `result.root_cause_labels()` (and the `check()` message, as "first failure(s)") names the bucket whose own solve failed. In a strike matrix (`strip_optionlet_surface`, `caplet_strip_node`) each bucket is labelled by strike and maturity, e.g. `"K=3.00% cap 2Y"`, and the downstream optionlet SABR fit reports every expiry fed the NaN as failed. See the [calibration guide](calibration.md#solvers) for the naming rules.
 
+#### Seeing it: flat cap vols vs stripped caplet vols
+
+A synthetic market (`rates_vol_snapshot`) quotes flat normal cap vols at seven
+maturities from 1Y to 10Y, with 0.5 vol-bp of noise, and the chain strips them
+(`caplet_strip_node`). The figure shows the at-the-money strike column:
+
+- **The flat vol is a running average.** A cap's flat vol blends every caplet
+  up to its maturity, so the flat curve (markers) is smoother than the caplet
+  term structure it hides. The 1Y cap is a single bucket, so there the two
+  coincide.
+- **Stripping amplifies noise.** Each bucket's vol is backed out from the
+  *difference* between two neighbouring caps, so 0.5 bp of quote noise becomes
+  errors of a few bp in the stripped vols (bottom panel), largest in the long
+  buckets, where a short extension of a long cap must explain the whole price
+  change. Every quoted cap is still repriced exactly; it is the split between
+  buckets that is noisy.
+
+```python exec="on" html="on" source="tabbed-right" title="cap_strip_plot.py" session="rates-vol"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, cached, render
+
+
+@cached
+def rates_vol_market():
+    import jax.numpy as jnp
+
+    import valax
+    from valax.calibration import calibrate_market
+    from valax.calibration.chain import CalibrationChain
+    from valax.market import RatesVolSpec, RatesWorldSpec, SeedRegistry, default_config, rates_vol_snapshot
+
+    registry = SeedRegistry(master_seed=7, library_version=valax.__version__)
+    vol_spec = RatesVolSpec(cap_years=(1, 2, 3, 4, 5, 7, 10))
+    # Pillars to 30Y so the curves span the longest cube cell (5Y into 10Y).
+    world_spec = RatesWorldSpec(pillar_years=(1, 2, 3, 4, 5, 7, 10, 15, 20, 30))
+    snap, world = rates_vol_snapshot(registry, default_config(), world_spec, vol_spec,
+                                     bp_noise=0.5, vol_bp_noise=0.5)
+    curves, vols = snap.parts["curves"], snap.parts["vols"]
+    chain = CalibrationChain(nodes=(curves.node, vols.cube_node, vols.strip_node))
+    calibrated = calibrate_market(chain, snap.quotes, snap.fixed, strict=True)
+
+    strip, cube = (calibrated.market.surfaces[i] for i in (vol_spec.strip_id, vol_spec.cube_id))
+    offsets = jnp.asarray(vol_spec.strike_offsets_bp) * 1e-4
+    smile = lambda c, i, j: jnp.stack([
+        c(cube.forwards[i, j] + o, cube.expiries[i], cube.tenors[j], forward=cube.forwards[i, j])
+        for o in offsets])
+    n_e, n_t = len(vol_spec.expiry_years), len(vol_spec.tenor_years)
+    dense = jnp.linspace(offsets[0] - 0.005, offsets[-1] + 0.005, 41)
+    return dict(
+        # cap strip: (n_strikes, n_caps) flat quotes; (n_strikes, n_optionlets) vols
+        flat=jnp.array([[snap.quotes[k] for k in row] for row in vols.cap_keys]),
+        cap_years=jnp.asarray(vol_spec.cap_years, dtype=float),
+        cap_strikes=strip.strike, opt_expiries=strip.expiries[0],
+        strip_vols=strip.vols, true_vols=world.strip.vols,
+        strip_residual=calibrated.results[2].diagnostics.max_abs_residual,
+        # swaption cube: quotes, fit and truth at the quoted strikes, plus dense smiles
+        expiries=cube.expiries, tenors=cube.tenors, offsets=offsets, dense=dense,
+        quotes=jnp.array([[[snap.quotes[k] for k in cell] for cell in row]
+                          for row in vols.swaption_keys]),
+        fit=jnp.stack([jnp.stack([smile(cube, i, j) for j in range(n_t)]) for i in range(n_e)]),
+        true=jnp.stack([jnp.stack([smile(world.cube, i, j) for j in range(n_t)]) for i in range(n_e)]),
+        fit_dense=jnp.stack([jnp.stack([jnp.stack([
+            cube(cube.forwards[i, j] + o, cube.expiries[i], cube.tenors[j], forward=cube.forwards[i, j])
+            for o in dense]) for j in range(n_t)]) for i in range(n_e)]),
+    )
+
+
+rv = rates_vol_market()
+atm = 1                                                   # the 0 bp strike column
+err_bp = 1e4 * (rv["strip_vols"][atm] - rv["true_vols"][atm])
+# Self-checks: the strip reprices its caps; the 1Y cap is one bucket; errors stay at a few bp.
+assert rv["strip_residual"].max() < 1e-12
+assert abs(rv["strip_vols"][atm][0] - rv["flat"][atm][0]) < 1e-10
+assert np.abs(err_bp).max() < 10
+
+t = rv["opt_expiries"]
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.06)
+fig.add_scatter(x=t, y=1e4 * rv["strip_vols"][atm], name="stripped caplet vols", line_shape="hv",
+                line=dict(color=ACCENT, width=2.5), row=1, col=1)
+fig.add_scatter(x=t, y=1e4 * rv["true_vols"][atm], name="true caplet vols", line_shape="hv",
+                line=dict(color="white", width=1, dash="dash"), opacity=0.6, row=1, col=1)
+fig.add_scatter(x=rv["cap_years"], y=1e4 * rv["flat"][atm], name="flat cap vols (quotes)",
+                mode="markers+lines", marker=dict(color=BLUE, size=9), line=dict(color=BLUE, width=1),
+                row=1, col=1)
+fig.add_bar(x=t, y=err_bp, name="stripped − true", marker_color=ACCENT, opacity=0.7,
+            showlegend=False, row=2, col=1)
+fig.update_yaxes(title_text="normal vol (bp)", row=1, col=1)
+fig.update_yaxes(title_text="error (bp)", row=2, col=1)
+fig.update_xaxes(title_text="optionlet expiry / cap maturity (years)", row=2, col=1)
+fig.update_layout(legend=dict(orientation="h", y=1.1), title_text=f"strike {1e2 * rv['cap_strikes'][atm]:.2f}%",
+                  title_x=0.99, title_xanchor="right", title_font_size=12)
+print(render(fig, height=520))
+```
+
 ### From a strip to a surface
 
 `strip_caplet_vols` gives one *column*: the term structure at a single strike. `strip_optionlet_surface` does the whole quotes → surface leg — strip each strike column, transpose into one smile per optionlet expiry, read the ATM anchor (the projected forwards) off the curves, and fit one SABR model per expiry:
@@ -601,6 +696,51 @@ to make the cube a node of a calibration chain (curves → cube), so swaption-vo
 quote risk and the curve risk of the forwards come out of one adjoint sweep —
 the starting point of per-trade model calibration in
 [example 14](../examples.md#per-trade-model-calibration-for-bermudans).
+
+### Seeing it: the cube is a grid of smiles
+
+The same synthetic market as the cap-strip figure quotes normal swaption vols at
+five strikes (ATM ± 50 and ± 100 bp) for each of nine expiry × tenor cells, with
+0.5 vol-bp of noise; `swaption_cube_node` fits one SABR smile per cell on the
+curve-implied forward. Each panel is a cell: rows are expiries, columns are
+underlying tenors. The fit runs through the quotes to within about the noise,
+and the dashed true smile shows what the noise costs. Between the cells the cube
+interpolates the SABR parameters, so a swaption off the grid gets a smile
+blended from its neighbours rather than a vol interpolated strike by strike.
+
+```python exec="on" html="on" source="tabbed-right" title="swaption_cube_plot.py" session="rates-vol"
+# Reuses `rv`, the calibrated market computed in the cap-strip figure above.
+from plotly.subplots import make_subplots
+from _figures import ACCENT, render
+
+resid_bp = 1e4 * np.abs(rv["fit"] - rv["quotes"])
+# Self-check: every cell's smile passes within a few noise sigmas of its quotes.
+assert resid_bp.max() < 3.0, resid_bp.max()
+
+n_e, n_t = len(rv["expiries"]), len(rv["tenors"])
+fig = make_subplots(rows=n_e, cols=n_t, shared_xaxes=True, shared_yaxes=True,
+                    horizontal_spacing=0.03, vertical_spacing=0.06,
+                    column_titles=[f"{t:g}Y tenor" for t in rv["tenors"]],
+                    row_titles=[f"{e:g}Y expiry" for e in rv["expiries"]])
+for i in range(n_e):
+    for j in range(n_t):
+        first = i == 0 and j == 0
+        fig.add_scatter(x=1e4 * rv["dense"], y=1e4 * rv["fit_dense"][i, j], name="SABR fit",
+                        line=dict(color=ACCENT, width=2), showlegend=first, legendgroup="fit",
+                        row=i + 1, col=j + 1)
+        fig.add_scatter(x=1e4 * rv["offsets"], y=1e4 * rv["true"][i, j], name="true smile",
+                        line=dict(color="white", width=1, dash="dash"), opacity=0.5,
+                        showlegend=first, legendgroup="true", row=i + 1, col=j + 1)
+        fig.add_scatter(x=1e4 * rv["offsets"], y=1e4 * rv["quotes"][i, j], name="quotes",
+                        mode="markers", marker=dict(color="white", size=6),
+                        showlegend=first, legendgroup="q", row=i + 1, col=j + 1)
+for j in range(n_t):
+    fig.update_xaxes(title_text="strike − ATM (bp)", row=n_e, col=j + 1)
+for i in range(n_e):
+    fig.update_yaxes(title_text="normal vol (bp)", row=i + 1, col=1)
+fig.update_layout(legend=dict(orientation="h", y=1.08))
+print(render(fig, height=640))
+```
 
 ### Premium quotes
 

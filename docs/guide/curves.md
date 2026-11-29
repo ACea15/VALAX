@@ -42,7 +42,7 @@ df_5y = curve(ymd_to_ordinal(2030, 1, 1))
 Three things to know:
 
 1. **Interpolation is log-linear on discount factors.** This gives piecewise-constant continuously-compounded forward rates between pillars. Simple, monotone, stable.
-2. **Extrapolation is flat** beyond the pillar range.
+2. **Extrapolation is flat in the discount factor** beyond the pillar range: past the last pillar the discount factor stays at its last value, so the forward rate there is zero and the zero rate decays like $1/T$. Give the curve pillars out to the longest cash flow it will discount.
 3. **The curve is a JAX pytree with `discount_factors` as a dynamic leaf.** That means `jax.grad` of any price function that takes this curve will produce one sensitivity per pillar — key-rate durations for free.
 
 ### Deriving zero and forward rates

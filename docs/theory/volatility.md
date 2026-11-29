@@ -123,6 +123,71 @@ $$
 
 where $\partial \sigma_{\text{loc}} / \partial k$ is evaluated at $(S_{t_n}, t_n + \tfrac{1}{2}\Delta t)$ via `jax.value_and_grad`, doubling per-step compute. This is **strong-order-1** (Euler is strong-order-0.5) but **weak-order-1** — the same as Euler. In practice this means Milstein has lower path-wise (sample-by-sample) error but the *expectations* it computes — option prices — converge at the same asymptotic rate. Empirically on a moderate equity skew with 4 seeds × 100k paths × {100–1000} steps, Milstein and midpoint-Euler give indistinguishable vanilla-reprice bp errors (both in the 5–25 bp range, MC-noise-dominated). The default is midpoint-Euler because it is cheaper for no measurable accuracy loss on vanilla and SLV-calibration use cases; opt in to Milstein when the binding constraint is *path-wise* accuracy — realized variance, quadratic-variation-style payoffs, or research into the path-distribution structure of the SDE. To tighten the vanilla-reprice gate below the MC-noise floor, use variance reduction (control variates) rather than a higher-order scheme.
 
+**Seeing it: implied vs local volatility.** The figure applies `dupire_local_vol` to an SVI surface with a 20% at-the-money vol and a negative skew that flattens with expiry (left: implied, right: local, same colour scale), with a one-year slice below. Two things to notice:
+
+- **Local vol exaggerates the smile.** It is steeper and reaches much higher in the wings than implied vol. Implied vol is, roughly, an *average* of local vol along the paths from spot to the strike, so to produce a given implied skew the local skew must be larger.
+- **"Local skew is twice the implied skew" is a short-expiry rule.** The factor of two holds when the implied skew does not decay with expiry: below the first quoted expiry, where VALAX holds implied vol constant in $T$, the ratio of at-the-money skews is 1.9. When the implied skew decays with expiry, as it does here from three months on (like $1/\sqrt{T}$), the ratio falls to about 1.3, because the local skew at a given time only has to explain the implied skews at later expiries.
+
+```python exec="on" html="on" source="tabbed-right" title="dupire_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, cached, render
+
+
+@cached
+def implied_vs_local():
+    import jax
+    import jax.numpy as jnp
+
+    from valax.pricing.analytic.dupire import dupire_local_vol
+    from valax.surfaces import SVIVolSurface
+
+    # Raw SVI per expiry: 20% ATM vol, rho = -0.5, wings b ∝ √T (skew decays like 1/√T).
+    T = jnp.array([0.25, 0.5, 1.0, 2.0, 3.0])
+    b, sig = 0.10 * jnp.sqrt(T), jnp.full_like(T, 0.15)
+    surface = SVIVolSurface(expiries=T, forwards=100 * jnp.exp(0.02 * T),
+                            a_vec=0.04 * T - b * sig, b_vec=b, rho_vec=jnp.full_like(T, -0.5),
+                            m_vec=jnp.zeros_like(T), sigma_vec=sig)
+
+    implied = lambda k, t: jnp.sqrt(surface.total_variance(k, t) / t)
+    local = lambda k, t: dupire_local_vol(surface, k, t)
+    grid = lambda f, ks, ts: jax.vmap(lambda t: jax.vmap(lambda k: f(k, t))(ks))(ts)
+
+    k, t = jnp.linspace(-0.5, 0.4, 46), jnp.linspace(0.1, 3.0, 30)
+    skew = lambda f, t: jax.grad(f)(0.0, jnp.array(t))       # ∂σ/∂k at the money
+    return dict(k=k, t=t, iv=grid(implied, k, t), lv=grid(local, k, t),
+                ratio={tt: float(skew(local, tt) / skew(implied, tt)) for tt in (0.1, 1.0)})
+
+
+d = implied_vs_local()
+# Self-checks: local vol is finite; its skew is ~2x implied at short expiry, less once
+# the implied skew decays.
+assert np.isfinite(d["lv"]).all()
+assert 1.8 < d["ratio"][0.1] < 2.1 and 1.0 < d["ratio"][1.0] < 1.6, d["ratio"]
+
+k, t = d["k"], d["t"]
+zmin, zmax = 100 * d["lv"].min(), 100 * d["lv"].max()
+fig = make_subplots(rows=2, cols=2, row_heights=[0.62, 0.38], vertical_spacing=0.08,
+                    specs=[[{"type": "scene"}, {"type": "scene"}], [{"type": "xy", "colspan": 2}, None]],
+                    subplot_titles=["implied σ(k, T)", "local σ_loc(k, T)", "one-year slice"])
+for col, key in ((1, "iv"), (2, "lv")):
+    fig.add_surface(x=k, y=t, z=100 * d[key], colorscale="Viridis", cmin=zmin, cmax=zmax,
+                    showscale=(col == 2), colorbar=dict(title="vol %", len=0.6, y=0.72),
+                    hovertemplate="k %{x:.2f}<br>T %{y:.2f}<br>%{z:.1f}%<extra></extra>",
+                    row=1, col=col)
+scene = dict(xaxis_title="log-moneyness k", yaxis_title="T (y)", zaxis_title="vol %",
+             zaxis_range=[zmin, zmax], aspectratio=dict(x=1, y=1, z=0.9),
+             camera=dict(eye=dict(x=-1.5, y=-1.5, z=0.6)))
+fig.update_layout(scene=scene, scene2=scene)
+i = int(np.argmin(np.abs(t - 1.0)))
+fig.add_scatter(x=k, y=100 * d["iv"][i], name="implied", line=dict(color=BLUE, width=2.5), row=2, col=1)
+fig.add_scatter(x=k, y=100 * d["lv"][i], name="local", line=dict(color=ACCENT, width=2.5), row=2, col=1)
+fig.update_xaxes(title_text="log-moneyness k = ln(K/F)", row=2, col=1)
+fig.update_yaxes(title_text="vol (%)", row=2, col=1)
+fig.update_layout(margin=dict(t=40), legend=dict(x=0.02, y=0.3))
+print(render(fig, height=820))
+```
+
 **Why local vol matters.** It is the *minimum-complexity model* that reprices the entire vanilla surface by construction. For exotic pricing on equity desks it is the default fallback when calibration of a parametric model (Heston, SABR) leaves a residual smile error larger than the bid-ask. The Dupire surface is also the input to SLV's leverage-function calibration (§4.5) — the leverage $L(S, t)$ that turns Heston into a smile-matching SLV is defined as $L^2 = \sigma_{\text{Dupire}}^2 / \mathbb{E}[V_t \mid S_t = S]$, with the conditional expectation computed by a particle-method MC over Heston-warmstarted SLV paths.
 
 **Limitations.**

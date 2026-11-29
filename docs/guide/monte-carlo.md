@@ -334,6 +334,100 @@ so the whole pipeline remains `jax.jit` / `jax.vmap` friendly.
 | `generate_local_vol_paths(model, spot, T, n_steps, n_paths, key)` | `LocalVolModel` | `(n_paths, n_steps+1)` |
 | `generate_slv_paths(model, spot, T, n_steps, n_paths, key)` | `SLVModel` | `(spot_paths, var_paths)` each `(n_paths, n_steps+1)` |
 
+#### Seeing it: what three generators produce
+
+Twenty thousand paths from three generators. The shaded bands are the 5–95%
+and 25–75% quantiles across all paths, and a dozen individual paths are drawn
+on top:
+
+- **GBM spot** fans out lognormally: the band widens like $\sqrt{t}$ and is
+  skewed upward.
+- **Heston variance**, shown as $\sqrt{v_t}$ in vol points, with the Feller
+  condition violated ($2\kappa\theta = 0.08 < \xi^2 = 0.49$). Within half a
+  year the *median* vol falls from 20% to about 5% even though the long-run
+  level $\theta$ is a 20% vol: the variance distribution piles up near zero
+  with a long upper tail. Many paths are pinned at zero variance for long
+  stretches (37% of them at the horizon here), which is the regime the QE
+  scheme is built to sample without bias.
+- **Hull–White short rate**, sampled exactly: a Gaussian band that stops
+  widening as mean reversion takes hold, and a rate that goes negative on
+  some paths.
+
+Each panel also checks the property that makes the paths usable for pricing:
+discounted spot (GBM, Heston) and the money-market deflator (Hull–White)
+average back to today's spot and discount factor, to within Monte Carlo
+error.
+
+```python exec="on" html="on" source="tabbed-right" title="sample_paths_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, TEAL, cached, n, render
+
+
+@cached
+def sample_paths(n_paths, n_steps):
+    import jax
+    import jax.numpy as jnp
+
+    from valax.curves import flat_curve
+    from valax.models import BlackScholesModel, HestonModel
+    from valax.models.hull_white import HullWhiteModel
+    from valax.pricing.mc import generate_gbm_paths, generate_heston_paths, generate_hull_white_paths
+
+    k_gbm, k_heston, k_hw = jax.random.split(jax.random.PRNGKey(1), 3)
+    spot, r, T = jnp.array(100.0), jnp.array(0.03), jnp.array(2.0)
+
+    gbm = generate_gbm_paths(BlackScholesModel(vol=jnp.array(0.25), rate=r, dividend=jnp.array(0.0)),
+                             spot, T, n_steps, n_paths, k_gbm)
+    heston = HestonModel(v0=jnp.array(0.04), kappa=jnp.array(1.0), theta=jnp.array(0.04),
+                         xi=jnp.array(0.7), rho=jnp.array(-0.7), rate=r, dividend=jnp.array(0.0))
+    S, v = generate_heston_paths(heston, spot, T, n_steps, n_paths, k_heston)
+    hw = HullWhiteModel(mean_reversion=jnp.array(0.05), volatility=jnp.array(0.01),
+                        initial_curve=flat_curve(0.03))
+    rates = generate_hull_white_paths(hw, 10.0, n_steps, n_paths, k_hw)
+
+    q = jnp.array([0.05, 0.25, 0.5, 0.75, 0.95])
+    bands = lambda x: jnp.quantile(x, q, axis=0)
+    deflate = jnp.exp(-r * T)
+    return dict(
+        t2=jnp.linspace(0.0, 2.0, n_steps + 1), t10=jnp.linspace(0.0, 10.0, n_steps + 1),
+        gbm=bands(gbm), gbm_paths=gbm[:12],
+        vol=bands(100 * jnp.sqrt(v)), vol_paths=100 * jnp.sqrt(v[:12]),
+        rate=bands(100 * rates.short_rates), rate_paths=100 * rates.short_rates[:12],
+        stuck=jnp.mean(v[:, -1] < 1e-4),
+        # martingale checks: (sample mean, its standard error, exact value)
+        mart={"GBM": (jnp.mean(gbm[:, -1]) * deflate, jnp.std(gbm[:, -1]) * deflate / n_paths ** 0.5, spot),
+              "Heston": (jnp.mean(S[:, -1]) * deflate, jnp.std(S[:, -1]) * deflate / n_paths ** 0.5, spot),
+              "Hull-White": (jnp.mean(jnp.exp(rates.log_discount_factors[:, -1])),
+                             jnp.std(jnp.exp(rates.log_discount_factors[:, -1])) / n_paths ** 0.5,
+                             jnp.exp(-0.03 * 10.0))},
+    )
+
+
+d = sample_paths(n(20_000, 4_000), 120)
+# Self-checks: every generator is a martingale under its numeraire, within 3 standard errors.
+for name, (mean, se, exact) in d["mart"].items():
+    assert abs(mean - exact) < 3 * se, (name, mean, exact, se)
+
+fig = make_subplots(rows=1, cols=3, horizontal_spacing=0.07,
+                    subplot_titles=["GBM spot", "Heston √v (vol %)", "Hull–White short rate (%)"])
+panels = ((1, "t2", "gbm", ACCENT), (2, "t2", "vol", BLUE), (3, "t10", "rate", TEAL))
+for col, tkey, key, color in panels:
+    t, b = d[tkey], d[key]
+    for lo, hi, alpha in ((0, 4, 0.15), (1, 3, 0.3)):
+        fig.add_scatter(x=np.r_[t, t[::-1]], y=np.r_[b[hi], b[lo][::-1]], fill="toself",
+                        fillcolor=color, opacity=alpha, line=dict(width=0), hoverinfo="skip",
+                        showlegend=False, row=1, col=col)
+    for path in d[f"{key}_paths"]:
+        fig.add_scatter(x=t, y=path, line=dict(color="white", width=0.7), opacity=0.35,
+                        hoverinfo="skip", showlegend=False, row=1, col=col)
+    fig.add_scatter(x=t, y=b[2], line=dict(color=color, width=2.5), name="median",
+                    showlegend=False, row=1, col=col)
+    fig.update_xaxes(title_text="time (years)", row=1, col=col)
+fig.add_hline(y=0, line=dict(color="rgba(255,255,255,0.3)", dash="dot"), row=1, col=3)
+print(render(fig, height=420))
+```
+
 ### Geometric Brownian Motion
 
 $$dS = (r - q) S\, dt + \sigma S\, dW$$

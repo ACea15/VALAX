@@ -113,6 +113,18 @@ snap, vol_world = rates_vol_snapshot(
 calibrated = calibrate_market(snap.chain, snap.quotes, snap.fixed, strict=True)
 ```
 
+!!! warning "Give the curves enough pillars for the cube"
+    The default `RatesWorldSpec` quotes curves only to 10Y, while the default
+    cube's longest cell is a 5Y-into-10Y swaption, whose underlying runs to 15Y.
+    Beyond the last pillar a discount curve is extrapolated with a flat discount
+    factor (zero forward rate), so that cell's true forward comes out far below
+    the curve (2.6% on a 4.5% curve for `master_seed=7`), an artefact of the
+    generator rather than a market feature. Pass
+    `RatesWorldSpec(pillar_years=(1, 2, 3, 4, 5, 7, 10, 15, 20, 30))` (or at
+    least out to the longest expiry plus tenor) when using the cube, as the
+    [cap-strip and cube figures](vol-surfaces.md#seeing-it-flat-cap-vols-vs-stripped-caplet-vols)
+    do.
+
 Examples 10–14 (`examples/1*_unified_*.py`) walk the full workflow on these
 snapshots — example 14 adds per-trade Hull–White calibration on co-terminal
 baskets read off the calibrated cube; see

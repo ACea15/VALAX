@@ -261,6 +261,99 @@ level in `model_levels`: it solves the basket level's transposed system for
 so `risk.quotes` holds both the trade's vega to every cube quote and its delta
 to every curve quote (including the curve paths through the basket's targets).
 
+#### Seeing it: constant σ against the co-terminal bootstrap
+
+The two modes on a 1Y-into-10Y annual Bermudan (nine exercise dates, so nine
+co-terminal swaptions), with the mean reversion held at 3%, on a synthetic
+market whose cube spans 1–10Y expiries and tenors. Top: the fitted volatility.
+Bottom: how far each mode's model price misses each co-terminal's cube price.
+
+- **One constant σ is a compromise.** It misses the co-terminals by several
+  percent in both directions: a flat Hull–White vol cannot follow a term
+  structure of swaption vols.
+- **The bootstrap reprices every co-terminal exactly**, by giving σ one
+  bucket per exercise date, at the cost of a σ(t) that follows every feature of
+  the cube, noise included. Each bucket is backed out from the *difference*
+  between neighbouring co-terminals, as in cap stripping, so the late buckets
+  (where the swaptions are shortest and most similar) move most; here the last
+  one drops to about a quarter of the level.
+
+```python exec="on" html="on" source="tabbed-right" title="coterminal_bootstrap_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, cached, render
+
+
+@cached
+def coterminal_fits():
+    import jax.numpy as jnp
+
+    import valax
+    from valax.calibration import (calibrate_market, calibrate_model, coterminal_swaptions,
+                                   positive, swaption_basket_node)
+    from valax.calibration.chain import CalibrationChain
+    from valax.instruments.rates import BermudanSwaption
+    from valax.market import (QuoteSet, RatesVolSpec, RatesWorldSpec, SeedRegistry,
+                              default_config, rates_vol_snapshot)
+    from valax.models.hull_white import HullWhiteModel
+
+    vol_spec = RatesVolSpec(expiry_years=(1, 2, 3, 5, 7, 10), tenor_years=(1, 2, 3, 5, 7, 10),
+                            cap_years=(1,))
+    snap, world = rates_vol_snapshot(
+        SeedRegistry(master_seed=7, library_version=valax.__version__), default_config(),
+        RatesWorldSpec(pillar_years=(1, 2, 3, 4, 5, 7, 10, 15, 20, 30)), vol_spec,
+        bp_noise=0.5, vol_bp_noise=0.5)
+    chain = CalibrationChain(nodes=snap.chain.nodes[:2])          # curves -> cube
+    quotes = snap.quotes.select(chain.quote_keys)
+    market = calibrate_market(chain, quotes, snap.fixed, strict=True).market
+
+    ref = int(world.rates.reference_date)
+    trade = BermudanSwaption(
+        exercise_dates=jnp.array([ref + 365 * k for k in range(1, 10)], jnp.int32),
+        fixed_dates=jnp.array([ref + 365 * k for k in range(2, 11)], jnp.int32),
+        strike=jnp.asarray(0.05), notional=jnp.asarray(1.0), day_count=world.rates.day_count,
+        discount_id=world.discount_id, forward_id=world.forward_id)
+    fixed = snap.fixed.merge(QuoteSet.from_dict({"HW.MEAN_REVERSION": 0.03}))
+
+    out = {}
+    for mode in ("least_squares", "coterminal_bootstrap"):
+        node = swaption_basket_node(
+            "hw", template=HullWhiteModel(mean_reversion=jnp.asarray(0.03),
+                                          volatility=jnp.asarray(0.008)),
+            basket=coterminal_swaptions(trade), cube_id=vol_spec.cube_id,
+            transforms={"volatility": positive()},
+            fixed_fields={"mean_reversion": "HW.MEAN_REVERSION"}, mode=mode)
+        fit = calibrate_model(node, quotes, market, fixed, strict=True)
+        out[mode] = dict(vol=fit.value.volatility, times=fit.value.volatility_times,
+                         miss=jnp.ravel(fit.diagnostics.residuals))  # relative, per co-terminal
+    return out
+
+
+d = coterminal_fits()
+ls, bs = d["least_squares"], d["coterminal_bootstrap"]
+# Self-checks: the bootstrap reprices every co-terminal; one constant sigma cannot.
+assert np.abs(bs["miss"]).max() < 1e-8
+assert np.abs(ls["miss"]).max() > 0.01
+
+edges = np.concatenate([[0.0], bs["times"], [10.0]])
+expiries = np.arange(1, 10)
+fig = make_subplots(rows=2, cols=1, row_heights=[0.6, 0.4], vertical_spacing=0.12)
+fig.add_scatter(x=edges, y=1e4 * np.append(bs["vol"], bs["vol"][-1]), line_shape="hv",
+                name="co-terminal bootstrap σ(t)", line=dict(color=ACCENT, width=2.5), row=1, col=1)
+fig.add_scatter(x=[0, 10], y=[1e4 * ls["vol"][0]] * 2, name="least-squares constant σ",
+                line=dict(color=BLUE, width=2, dash="dash"), row=1, col=1)
+fig.add_bar(x=expiries - 0.18, y=100 * ls["miss"], width=0.34, name="constant σ: price miss",
+            marker_color=BLUE, row=2, col=1)
+fig.add_bar(x=expiries + 0.18, y=100 * bs["miss"], width=0.34, name="bootstrap: price miss (≈ 0)",
+            marker_color=ACCENT, row=2, col=1)
+fig.update_xaxes(title_text="time (years)", range=[0, 10], row=1, col=1)
+fig.update_xaxes(title_text="co-terminal expiry (years, each into the 10Y end)", row=2, col=1)
+fig.update_yaxes(title_text="Hull–White σ (bp)", row=1, col=1)
+fig.update_yaxes(title_text="price miss (%)", row=2, col=1)
+fig.update_layout(legend=dict(orientation="h", y=1.1), bargap=0.1)
+print(render(fig, height=560))
+```
+
 **Many trades.** Baskets may be traced, so same-shaped per-trade baskets
 calibrate in one compiled program; the curve-free fitted models stack:
 
