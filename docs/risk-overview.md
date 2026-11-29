@@ -40,55 +40,58 @@ A useful mental model: **traders and MRM disagree about how much risk a position
 
 ## 3. The end-to-end pipeline
 
-Every number in §2 is produced by the same chain of transformations. From left to right:
+Every number in §2 is produced by the same chain of transformations, from top
+to bottom. Solid boxes run on a `MarketState` today. **Dashed amber** boxes still
+run only on the legacy flat `MarketData` path (their keyed port is pending).
+**Dashed grey** boxes are planned.
 
-```
-   Raw market quotes
-         │
-         ▼
-  ┌────────────────┐    bootstrap / fit
-  │  Curves &      │◄─────────────────────  (valax/curves, valax/surfaces,
-  │  surfaces      │                         valax/calibration)
-  └────────┬───────┘
-           │
-           ▼
-  ┌────────────────┐
-  │  MarketState   │   ←—— one pytree carrying every risk factor's level
-  │  (pytree)      │       (CurveGraph, surfaces, spots, dividends;
-  └────────┬───────┘        valax/core/market_state.py)
-           │
-           ▼
-  ┌────────────────┐
-  │  Pricing fn    │   price(instrument, model, MarketState) -> PricingResult
-  │  V(·)          │       (valax/core/pricing.py → valax/pricing/*)
-  └────────┬───────┘
-           │   one reverse-mode pass
-           ▼
-  ┌────────────────┐
-  │ Bucketed       │   δ_x = ∇_x V       (autodiff, no bumps)
-  │ sensitivities  │   γ_x = ∇²_x V      at the base market
-  └────────┬───────┘       (keyed_sensitivities → KeyedSensitivities,
-           │                valax/risk/state_sensitivities.py)
-           │
-           ├──────────────► bucket via A or J ──► bucketed Δ, γ ──► limits / capital
-           │                (valax/risk/bucketing.py)
-           ▼
-  ┌────────────────┐                                  ┌───────────────┐
-  │ Scenarios      │ ── shock ───────────► many ──►   │   P&L vector  │
-  │ (historical /  │                       reprices   │  (n_scenarios)│
-  │  parametric /  │   or                             └───────┬───────┘
-  │  stress)       │ ── waterfall terms ──►  RTPL ──►         │
-  └────────────────┘  (cheap arithmetic)                      │
-           │                                                  ▼
-           │                                          ┌───────────────┐
-           │                                          │   VaR  / ES   │  ←—— sample stats
-           │                                          │   on PnL vec  │       (theory §7.1-7.2)
-           │                                          └───────┬───────┘
-           │                                                  │
-           ▼                                                  ▼
-   Backtest:   var_breaches → kupiec_pof → traffic light
-   PLA:        rtpl vs hpl → spearman + ks → FRTB zone
-   Capital:    bucketed Δ at FRTB vertices → SBA formula (planned)
+```mermaid
+flowchart TB
+    Q[/"Raw market quotes"/]
+    MS[("<b>MarketState</b><br/>one pytree with every risk factor's level:<br/>CurveGraph, surfaces, spots, dividends")]
+    V["<b>V(·)</b> · the only pricing function<br/>price(instrument, model, market) → PricingResult"]
+
+    Q -- "calibrate_market<br/>bootstrap / fit" --> MS --> V
+
+    subgraph BASE["At the base market · autodiff, no bumps"]
+        direction TB
+        S["<b>Bucketed sensitivities</b><br/>δ = ∇V, γ = ∇²V<br/>keyed_sensitivities → KeyedSensitivities"]
+        QR["<b>Quote-space risk</b><br/>chain_adjoint"]
+        BK["<b>Full-set bucketing</b> (A or J)<br/>bucket_sensitivities"]
+        SBA["FRTB SBA capital"]
+        DN["<b>Delta-normal VaR</b><br/>keyed_parametric_var · keyed_component_var"]
+    end
+
+    subgraph SCN["Under moves · scenarios and ladders"]
+        direction TB
+        SC["<b>Scenarios</b><br/>KeyedScenario + shock · keyed generators<br/>historical / parametric / stress"]
+        RG["<b>Revaluation grid</b> (ladder)<br/>revaluation_grid"]
+        FR["<b>Full revaluation</b><br/>group_scenario_pnl"]
+        WF["<b>Waterfall P&L</b> (Δ, Γ terms)<br/>keyed_waterfall_pnl"]
+        PNL["<b>P&L vector</b> (n_scenarios)<br/>per instrument group"]
+    end
+
+    V -- "one reverse pass (+ Hessian)" --> S
+    S -. "through the calibration chain" .-> QR
+    S --> BK --> SBA
+    S -- "+ block_covariance" --> DN
+    V -- "shifted levels along a direction" --> RG
+    SC --> FR
+    V --> FR
+    SC --> WF
+    S --> WF
+    FR --> PNL
+
+    VAR["<b>VaR / ES</b> · sample statistics<br/>value_at_risk · expected_shortfall"]
+    BT["<b>VaR backtest</b><br/>var_breaches → kupiec_pof / christoffersen_*<br/>→ basel_traffic_light"]
+    PLA["<b>FRTB PLA</b><br/>RTPL vs HPL vectors → pla_spearman + pla_ks<br/>→ pla_traffic_light"]
+    PNL --> VAR --> BT
+    PNL --> PLA
+
+    classDef legacy stroke:#ffb300,stroke-width:2px,stroke-dasharray:6 4
+    classDef planned stroke:#888,stroke-dasharray:3 3,color:#999
+    class BK,PLA legacy
+    class SBA planned
 ```
 
 *Bucketed sensitivities* are base-point Greeks, one per risk-factor bucket

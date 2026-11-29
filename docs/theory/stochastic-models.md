@@ -4,6 +4,62 @@
 
 Each model in VALAX defines a stochastic process for one or more state variables under $\mathbb{Q}$. The choice of model determines what dynamics are captured (constant vol, stochastic vol, smile, term structure).
 
+### 2.0 Where a model's inputs come from
+
+A model's equations contain three kinds of input, and VALAX sources each kind
+differently. Every model section below ends with an **Inputs and calibration**
+table that says which kind each input is and links to where it is built.
+
+1. **Market objects, read at pricing time.** Rates come from discount and
+   projection curves, spots and dividends from the market, implied vols from a
+   vol surface. The model leaves these empty (`rate=None`, `vol=None`, or no
+   `initial_curve`), and `price()` fills them from the `MarketState` for each
+   trade: a constant rate $r$ becomes the curve's zero rate to the trade's
+   horizon, a constant $\sigma$ becomes the surface's vol at the trade's strike
+   and expiry, and a short-rate model receives the whole curve. Curves are
+   bootstrapped from deposits, FRAs, futures and swaps
+   ([Curves guide](../guide/curves.md)); surfaces are fitted to vanilla option
+   quotes ([Volatility Surfaces](../guide/vol-surfaces.md)).
+2. **Functions fitted exactly by construction.** Some time-dependent pieces
+   are not calibrated at all: they are pinned by an identity, with no solver.
+   Hull–White's drift $\theta(t)$ (and the G2++ and Cheyette shifts) reprice the
+   initial curve exactly; Dupire local vol reproduces the whole implied surface;
+   the LMM's initial forwards are read off the curve.
+3. **Model parameters calibrated to liquid instruments.** What remains — mean
+   reversions, vol-of-vol, correlations, and volatility levels that are either
+   constant or piecewise-constant in time — is fitted by a calibration level to
+   a basket of liquid options (vanillas, caps, swaptions) priced off the curves
+   and surfaces above. Any parameter can instead be held fixed (SABR $\beta$, a
+   co-terminal Hull–White mean reversion); a held-fixed input is reported, and
+   its sensitivity computed, like a quote.
+
+```mermaid
+flowchart LR
+    subgraph LIQ["Liquid instruments"]
+        QR[/"deposits · FRAs · futures · swaps"/]
+        QO[/"vanilla options · caps · swaptions"/]
+    end
+    C["<b>curve bootstrap</b><br/>discount & projection curves"]
+    S["<b>smile / surface fits</b><br/>vol surfaces, swaption cube"]
+    K["<b>model calibration</b><br/>constant or σ(t) parameters"]
+    M(["<b>model in price()</b>"])
+    QR --> C
+    QO --> S
+    QO --> K
+    C --> S
+    C --> K
+    S --> K
+    C -- "rates, initial curve<br/>(exact fit)" --> M
+    S -- "implied vol" --> M
+    K -- "model parameters" --> M
+```
+
+Each calibration's assumptions, defaults and known limitations are recorded
+once, in the [Calibration Assumptions Register](../applications/calibration-register.md);
+the how-to is the [calibration guide](../guide/calibration.md); and the
+chaining of these levels, with risk flowing back to the quotes, is
+[Calibration Chains](calibration-chains.md).
+
 ### 2.1 Black-Scholes / Geometric Brownian Motion
 
 **SDE** (under $\mathbb{Q}$):
@@ -14,11 +70,13 @@ $$
 
 where $r$ is the risk-free rate, $q$ is the continuous dividend yield, and $\sigma$ is the constant volatility.
 
-**Exact solution** (used for path generation in `valax/pricing/mc/paths.py`):
+**Exact solution:**
 
 $$
 S_T = S_0 \exp\!\left[\left(r - q - \tfrac{1}{2}\sigma^2\right)T + \sigma W_T\right]
 $$
+
+VALAX's GBM path generator (`generate_gbm_paths` in `valax/pricing/mc/paths.py`) does not sample this exact solution: it integrates the SDE in $S$ with diffrax's Euler–Maruyama scheme, which carries a time-discretisation bias that shrinks with the number of steps (see the error-versus-paths figure in [Underlying Numerical Engines § 5.3](pricing-methods.md#53-monte-carlo-simulation)).
 
 **Closed-form price** (Black-Scholes formula, implemented in `valax/pricing/analytic/black_scholes.py`):
 
@@ -40,6 +98,14 @@ $$
 **When to use:** Vanilla European equity/FX options where the smile effect is secondary, or as a benchmark for testing other methods. The BSM formula remains the industry standard for quoting implied volatility, even when pricing uses more complex models.
 
 **VALAX implementation:** Model in `valax/models/black_scholes.py` (`BlackScholesModel`, `GBMDrift`, `GBMDiffusion`). Analytic pricing in `valax/pricing/analytic/black_scholes.py`. MC paths via diffrax in `valax/pricing/mc/paths.py` (`generate_gbm_paths`). PDE solver in `valax/pricing/pde/solvers.py`. Binomial tree in `valax/pricing/lattice/binomial.py`.
+
+**Inputs and calibration.** Black-Scholes has no parameters of its own to calibrate: left empty, its three constants are read per trade from the market's term structures.
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $\sigma$ | market, read at pricing time | the implied-vol surface at the trade's (strike, expiry): [SVI / SABR / grid surfaces](../guide/vol-surfaces.md), fitted to vanilla quotes ([register](../applications/calibration-register.md#svi-slice-and-surface)) |
+| $r$ | market, read at pricing time | the discount curve's zero rate to the trade's horizon: [curve bootstrap](../guide/curves.md#5-multi-curve-bootstrap) ([register](../applications/calibration-register.md#joint-curve-bootstrap)) |
+| $q$ | market, read at pricing time | the underlying's dividend yield in the `MarketState` ([market inputs](../applications/calibration-register.md#explicit-market-inputs)) |
 
 ### 2.2 Black-76 (Futures / Forwards)
 
@@ -64,6 +130,14 @@ $$
 **Relationship to Black-Scholes:** Black-76 is Black-Scholes applied to a forward price rather than a spot price. Setting $F = S_0 e^{(r-q)T}$ recovers the BSM formula.
 
 **When to use:** Caplets, floorlets, and swaptions (`valax/pricing/analytic/caplets.py`, `valax/pricing/analytic/swaptions.py`). This is the market-standard model for quoting interest rate option volatilities.
+
+**Inputs and calibration.** Through `price()`, Black-76 and Bachelier are the quoting models of the vanilla rates options: the instrument is priced under `ImpliedVolModel(surface_id)`, which holds no numbers, and every input is a market object. The vol source's `is_normal` flag selects Black-76 (lognormal) or Bachelier (normal, §2.3).
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $\sigma$ (or $\sigma_n$) | market, read at pricing time | swaptions: the [swaption cube](../guide/vol-surfaces.md#swaption-cube-curve-aware-calibration) ([register](../applications/calibration-register.md#swaption-cube)); caps: the optionlet surface from [cap stripping](../guide/vol-surfaces.md#cap-caplet-optionlet-stripping-rates) ([register](../applications/calibration-register.md#caplet-strip), [optionlet SABR](../applications/calibration-register.md#optionlet-sabr-surface)) |
+| $F$ | market, read at pricing time | the projection curve of the instrument's index ([multi-curve bootstrap](../guide/curves.md#5-multi-curve-bootstrap)) |
+| discounting | market, read at pricing time | the discount (OIS) curve ([Why Multi-Curve?](../guide/why-multicurve.md)) |
 
 ### 2.3 Bachelier (Normal Model)
 
@@ -92,6 +166,8 @@ where $\phi$ is the standard normal density.
 
 **When to use:** Interest rate options in low/negative rate environments (EUR, JPY, CHF post-2014). Also used in `valax/pricing/analytic/caplets.py` and `valax/pricing/analytic/swaptions.py` as `caplet_price_bachelier` and `swaption_price_bachelier`.
 
+**Inputs and calibration.** As Black-76 (§2.2): through `price()`, a normal-vol source (`is_normal=True`) on the swaption cube or optionlet surface selects Bachelier.
+
 ### 2.4 Heston Stochastic Volatility
 
 **SDE** (two-factor system, implemented in `valax/models/heston.py`):
@@ -116,15 +192,89 @@ $$
 | $\xi$ | Vol-of-vol | 0.1–1.0 |
 | $\rho$ | Spot-vol correlation | −0.9 to −0.3 (equity) |
 
+What each parameter does to the one-year smile, priced by COS and shown as
+Black-Scholes implied vol: each panel varies one parameter around a base model
+(highlighted) with the others fixed. $\rho$ tilts the smile (skew). $\xi$ sets
+how strongly vol-of-vol acts: with the base's negative $\rho$ it mostly
+*deepens the skew* (the left wing rises, the right wing and the at-the-money
+vol fall) rather than adding symmetric curvature. $\kappa$ pulls the variance
+towards $\theta$ faster, which flattens the smile because vol-of-vol has less
+time to act.
+
+```python exec="on" html="on" source="tabbed-right" title="heston_parameters_plot.py"
+import numpy as np
+from plotly.colors import sample_colorscale
+from plotly.subplots import make_subplots
+from _figures import cached, render
+
+BASE = dict(v0=0.04, kappa=1.5, theta=0.04, xi=0.5, rho=-0.6)
+SWEEPS = {"rho": [-0.9, -0.6, -0.3, 0.0, 0.3], "xi": [0.1, 0.3, 0.5, 0.7, 0.9],
+          "kappa": [0.3, 0.8, 1.5, 3.0, 6.0]}
+
+
+@cached
+def heston_fans(BASE, SWEEPS):
+    import jax
+    import jax.numpy as jnp
+
+    from valax.instruments.options import EuropeanOption
+    from valax.models import HestonModel
+    from valax.pricing.analytic.black_scholes import black_scholes_implied_vol
+    from valax.pricing.analytic.heston import heston_cos_price
+
+    S, r, q, T = jnp.array(100.0), jnp.array(0.02), jnp.array(0.0), jnp.array(1.0)
+    K = jnp.linspace(70.0, 130.0, 61)
+
+    def smile(**params):
+        model = HestonModel(**{k: jnp.array(v) for k, v in params.items()})
+
+        def iv(k):
+            option = EuropeanOption(strike=k, expiry=T, is_call=True)
+            price = heston_cos_price(option, S, r, q, model)
+            return black_scholes_implied_vol(option, S, r, q, price)
+
+        return jax.vmap(iv)(K)
+
+    return dict(K=K, fans={p: jnp.stack([smile(**{**BASE, p: v}) for v in vals])
+                           for p, vals in SWEEPS.items()})
+
+
+d = heston_fans(BASE, SWEEPS)
+# Self-checks: rho < 0 gives a downward skew; with rho < 0, more vol-of-vol
+# deepens it (a steeper left-wing-minus-ATM spread); faster kappa flattens it.
+rho_fan, xi_fan, kappa_fan = d["fans"]["rho"], d["fans"]["xi"], d["fans"]["kappa"]
+mid = len(d["K"]) // 2
+assert rho_fan[0, 0] > rho_fan[0, -1]
+assert xi_fan[-1, 0] - xi_fan[-1, mid] > xi_fan[0, 0] - xi_fan[0, mid]
+assert kappa_fan[-1, 0] - kappa_fan[-1, -1] < kappa_fan[0, 0] - kappa_fan[0, -1]
+
+names = {"rho": "ρ (skew)", "xi": "ξ (vol-of-vol)", "kappa": "κ (mean reversion)"}
+fig = make_subplots(rows=1, cols=3, shared_yaxes=True, horizontal_spacing=0.03,
+                    subplot_titles=[f"vary {names[p]}" for p in SWEEPS])
+for col, (p, vals) in enumerate(SWEEPS.items(), start=1):
+    colors = sample_colorscale("Plasma", np.linspace(0.1, 0.9, len(vals)))
+    for v, c, iv in zip(vals, colors, d["fans"][p]):
+        is_base = v == BASE[p]
+        fig.add_scatter(x=d["K"], y=100 * iv, name=f"{p} = {v:g}", showlegend=False,
+                        line=dict(color=c, width=3.5 if is_base else 1.6),
+                        hovertemplate=f"{p} = {v:g}<br>K %{{x:.0f}}<br>vol %{{y:.2f}}%<extra></extra>",
+                        row=1, col=col)
+        fig.add_annotation(x=d["K"][-1], y=100 * iv[-1], text=f"{v:g}", showarrow=False,
+                           xanchor="left", font=dict(color=c, size=11), row=1, col=col)
+    fig.update_xaxes(title_text="strike (spot = 100)", range=[68, 138], row=1, col=col)
+fig.update_yaxes(title_text="implied vol (%)", row=1, col=1)
+print(render(fig, height=420))
+```
+
 **The Feller condition:** If $2\kappa\theta > \xi^2$, the variance process $v_t$ is strictly positive almost surely. When violated, $v_t$ can hit zero — a regime that defeats naïve Euler-with-reflection schemes, which acquire $O(1/\sqrt{n_{\text{steps}}})$ bias at the absorbing boundary. VALAX's `generate_heston_paths` (in `valax/pricing/mc/paths.py`) is implemented as **Andersen's (2008) Quadratic-Exponential (QE) scheme**, which is bias-free in distribution at each $\Delta t$ step regardless of Feller compliance. The variance is sampled by exact two-moment matching against either a shifted-squared-normal (quadratic branch, low variance-of-variance) or a Bernoulli–exponential mixture (exponential branch, high variance-of-variance); the log-spot uses Andersen's matching "central" discretisation with trapezoidal weights $\gamma_1 = \gamma_2 = 1/2$. This is the canonical choice for Heston MC and is why the validation pyramid's Stage-3 Heston Asian chain test (`tests/test_quantlib_comparison/test_exotic_on_heston_surface_ql.py`) agrees with QuantLib's `MCDiscreteArithmeticAPHestonEngine` at $3\,\text{SE}$ on Feller-violating calibrated parameter sets.
 
-**Characteristic function** (not yet implemented — see Roadmap P2.1):
+**Characteristic function:**
 
 $$
 \phi(\omega) = \mathbb{E}^{\mathbb{Q}}[e^{i\omega \ln S_T}] = \exp\!\big(C(\omega, T) + D(\omega, T)\,v_0 + i\omega \ln S_0\big)
 $$
 
-where $C$ and $D$ satisfy Riccati ODEs with known closed-form solutions. This enables semi-analytic pricing via the COS method (Fang-Oosterlee) or Carr-Madan FFT, giving prices in microseconds rather than the seconds required by MC.
+where $C$ and $D$ satisfy Riccati ODEs with known closed-form solutions. This enables semi-analytic pricing of Europeans by Fourier inversion. VALAX uses the COS method (Fang–Oosterlee) on the Lord–Kahl "little trap" form of $\phi$, which avoids the branch-cut discontinuity of the original formula (`heston_cos_price`, the default European route through `price()`); it prices in microseconds rather than the seconds MC needs, which is what makes calibration fast.
 
 **What Heston captures that Black-Scholes cannot:**
 
@@ -137,9 +287,15 @@ where $C$ and $D$ satisfy Riccati ODEs with known closed-form solutions. This en
 
 - Cannot produce short-dated smile steepness seen in practice (no jumps)
 - Five parameters to calibrate — potential overfitting or flat directions in the loss surface
-- MC-only in VALAX currently — too slow for real-time calibration (COS method will fix this)
 
-**VALAX implementation:** Model definition in `valax/models/heston.py` (`HestonModel`). MC simulation via Andersen QE in `valax/pricing/mc/paths.py::generate_heston_paths`. Calibration in `valax/calibration/heston.py`. The simulation works in $(\\ln S, v)$ space with the QE-conditional Gaussian for the log-spot update at each step.
+**VALAX implementation:** Model definition in `valax/models/heston.py` (`HestonModel`). Europeans by COS in `valax/pricing/analytic/heston.py` (`heston_cos_price`). MC simulation via Andersen QE in `valax/pricing/mc/paths.py::generate_heston_paths`; the simulation works in $(\ln S, v)$ space with the QE-conditional Gaussian for the log-spot update at each step. Calibration in `valax/calibration/heston.py`.
+
+**Inputs and calibration.** All five Heston parameters are constant and calibrated jointly to vanilla option prices across expiries and strikes; the rates and dividend are market objects.
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $v_0, \kappa, \theta, \xi, \rho$ | calibrated, constant | `calibrate_heston` on vanilla prices, priced by COS ([calibration guide § 4](../guide/calibration.md#4-heston-stochastic-vol-calibration), [register](../applications/calibration-register.md#heston)); or as a chain level fitted per underlying ([From Quotes to Risk, Tier 2](../guide/calibration-to-risk.md#tier-2-a-calibrated-model)). Any subset can be held fixed (`fixed_params`) |
+| $r$, $q$ | market, read at pricing time | the discount curve's zero rate to the horizon and the underlying's dividend yield, as for Black-Scholes (§2.1) |
 
 ### 2.5 SABR
 
@@ -164,6 +320,68 @@ $$
 | $\rho$ | Forward-vol correlation | Controls skew (negative $\rho$ → downward skew) |
 | $\nu$ | Vol-of-vol | Controls smile curvature (wings) |
 
+The table, made visible: each panel varies one parameter around a base smile
+(highlighted) with the others held fixed, using Hagan's formula below. When
+$\beta$ varies, $\alpha$ is rescaled as $\alpha = \sigma_{\text{ATM}} F^{1-\beta}$
+so the at-the-money level stays roughly fixed and only the backbone's shape
+changes: a lower $\beta$ steepens the skew.
+
+```python exec="on" html="on" source="tabbed-right" title="sabr_parameters_plot.py"
+import numpy as np
+from plotly.colors import sample_colorscale
+from plotly.subplots import make_subplots
+from _figures import cached, render
+
+F, T, ATM = 100.0, 1.0, 0.20
+BASE = dict(beta=0.5, rho=-0.3, nu=0.5)
+SWEEPS = {"rho": [-0.6, -0.3, 0.0, 0.3, 0.6], "nu": [0.1, 0.3, 0.5, 0.8, 1.2],
+          "beta": [0.0, 0.25, 0.5, 0.75, 1.0]}
+
+
+@cached
+def sabr_fans(F, T, ATM, BASE, SWEEPS):
+    import jax
+    import jax.numpy as jnp
+
+    from valax.models import SABRModel
+    from valax.pricing.analytic.sabr import sabr_implied_vol
+
+    K = jnp.linspace(60.0, 150.0, 91)
+
+    def smile(beta, rho, nu):
+        model = SABRModel(alpha=jnp.array(ATM * F ** (1 - beta)), beta=jnp.array(beta),
+                          rho=jnp.array(rho), nu=jnp.array(nu))
+        return jax.vmap(lambda k: sabr_implied_vol(model, jnp.array(F), k, jnp.array(T)))(K)
+
+    return dict(K=K, fans={p: jnp.stack([smile(**{**BASE, p: v}) for v in vals])
+                           for p, vals in SWEEPS.items()})
+
+
+d = sabr_fans(F, T, ATM, BASE, SWEEPS)
+atm = np.argmin(np.abs(d["K"] - F))
+# Self-checks: negative rho tilts the smile down to the right; more nu lifts the wings.
+rho_fan, nu_fan = d["fans"]["rho"], d["fans"]["nu"]
+assert rho_fan[0, 0] - rho_fan[0, -1] > rho_fan[-1, 0] - rho_fan[-1, -1]
+assert nu_fan[-1, 0] > nu_fan[0, 0] and nu_fan[-1, -1] > nu_fan[0, -1]
+
+names = {"rho": "ρ (skew)", "nu": "ν (curvature)", "beta": "β (backbone)"}
+fig = make_subplots(rows=1, cols=3, shared_yaxes=True, horizontal_spacing=0.03,
+                    subplot_titles=[f"vary {names[p]}" for p in SWEEPS])
+for col, (p, vals) in enumerate(SWEEPS.items(), start=1):
+    colors = sample_colorscale("Plasma", np.linspace(0.1, 0.9, len(vals)))
+    for v, c, iv in zip(vals, colors, d["fans"][p]):
+        is_base = v == BASE[p]
+        fig.add_scatter(x=d["K"], y=100 * iv, name=f"{p} = {v:g}", showlegend=False,
+                        line=dict(color=c, width=3.5 if is_base else 1.6),
+                        hovertemplate=f"{p} = {v:g}<br>K %{{x:.0f}}<br>vol %{{y:.2f}}%<extra></extra>",
+                        row=1, col=col)
+        fig.add_annotation(x=d["K"][-1], y=100 * iv[-1], text=f"{v:g}", showarrow=False,
+                           xanchor="left", font=dict(color=c, size=11), row=1, col=col)
+    fig.update_xaxes(title_text="strike (F = 100)", range=[58, 160], row=1, col=col)
+fig.update_yaxes(title_text="implied vol (%)", row=1, col=1)
+print(render(fig, height=420))
+```
+
 **Hagan's approximation** (implemented in `valax/pricing/analytic/sabr.py`):
 
 SABR does not have a closed-form option price. Instead, Hagan et al. (2002) derived an asymptotic expansion for the **implied Black-76 volatility** $\sigma_B(K, F)$, which is then fed into the Black-76 formula. This two-step approach (SABR → implied vol → Black-76 → price) is the market standard for rates options.
@@ -183,6 +401,14 @@ The approximation is accurate for:
 **Why SABR dominates rates markets:** It has exactly the right number of parameters (4) to fit the smile at a single expiry with intuitive controls. $\beta$ is typically fixed (0, 0.5, or 1) from market convention, leaving 3 free parameters to fit. Per-expiry calibration matches the market practice of quoting swaption vols on a grid of (expiry, tenor) pairs.
 
 **VALAX implementation:** Analytic implied vol in `valax/pricing/analytic/sabr.py`. MC simulation in `valax/pricing/mc/sabr_paths.py` via diffrax. Per-expiry calibration in `valax/calibration/sabr.py`. Vol surface construction in `valax/surfaces/sabr_surface.py`.
+
+**Inputs and calibration.** SABR is calibrated **per expiry**: each smile has its own $(\alpha, \rho, \nu)$, and a surface interpolates the parameters across expiries, so their time dependence is one set per quoted expiry rather than a dynamic.
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $\alpha, \rho, \nu$ | calibrated, one set per expiry | equity / FX: `calibrate_sabr` (one smile) or `calibrate_sabr_surface` ([calibration guide § 3](../guide/calibration.md#3-sabr-smile-calibration), [SABR surface](../guide/vol-surfaces.md#sabr-surface); register: [smile](../applications/calibration-register.md#sabr-smile), [surface](../applications/calibration-register.md#sabr-surface)). Rates: one smile per swaption-cube cell ([register](../applications/calibration-register.md#swaption-cube)) or per caplet expiry ([optionlet SABR](../applications/calibration-register.md#optionlet-sabr-surface)) |
+| $\beta$ | held fixed (convention) | a reported fixed input: 0.5 typical for equity, 0 for rates |
+| $F$ | market, read at calibration and pricing | equity: spot, dividend and discount curve (the chain's `sabr_smile_node` fits on curve-implied forwards); rates: the index's projection curve |
 
 ### 2.6 LIBOR Market Model (LMM / BGM)
 
@@ -225,6 +451,13 @@ where $\eta(t)$ is the index of the first alive forward rate and $\delta_j$ is t
 **Initial curve and payoffs.** The initial forwards are read from the discount curve the model is bound to, $F_i(0) = \big(P(0,T_i)/P(0,T_{i+1}) - 1\big)/\tau_i$, and the path-wise deflator is $P(0,T_0)\big/\prod_{j<k}(1+\tau_j F_j(T_j))$ at $T_k$ — the spot-LIBOR numéraire, so $\mathbb{E}[\text{deflator}]$ reprices the curve (the martingale test). A European swaption exercised at $T_0$ is a function of the forward curve **observed at $T_0$**: with $D_i = \prod_{j \le i} (1 + \tau_j F_j(T_0))^{-1}$, the payoff is $A\,(S - K)^+$ with $A = \sum_i \tau_i D_i$ and $S = (1 - D_{N-1})/A$; the later fixings $F_j(T_j)$ are information after the exercise decision. Rebonato's frozen-weight approximation, $\sigma_S^2 S_0^2 T_0 = \sum_{ij} \partial_i S\,\partial_j S\,F_iF_j\rho_{ij}\int_0^{T_0}\sigma_i\sigma_j\,dt$, gives the Black swap vol the simulation is validated against.
 
 **VALAX implementation:** Full model in `valax/models/lmm.py` — curve-free: `price()` binds the curve from the `MarketState` and maps the trade onto the tenor grid from its dates ([Monte Carlo § LMM through `price()`](../guide/monte-carlo.md#lmm-through-price)). Path generation in `valax/pricing/mc/lmm_paths.py`. Rate payoffs (caplet, cap, swaption) in `valax/pricing/mc/rate_payoffs.py`. Bermudan swaption pricing via Longstaff-Schwartz in `valax/pricing/mc/bermudan.py`.
+
+**Inputs and calibration.** The LMM's curve is market data; its volatility and correlation structures are not calibrated yet.
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $F_i(0)$ | fitted exactly by construction | read off the market curve the model is bound to by `price()` ([curve bootstrap](../guide/curves.md#5-multi-curve-bootstrap)) |
+| $\sigma_i(t)$ (`PiecewiseConstantVol`, `RebonatoVol`), $\rho_{ij}$ | set by hand | **no calibrator yet** ([register](../applications/calibration-register.md#lmm), [roadmap](../roadmap.md#26-libor-market-model-lmm-bgm)); the natural targets are caplet vols for $\sigma_i$ and swaptions for $\rho_{ij}$ |
 
 ### 2.7 Garman-Kohlhagen (FX Options)
 
@@ -276,6 +509,14 @@ The **premium-adjusted delta** accounts for the fact that when the option premiu
 
 **VALAX implementation:** Instruments in `valax/instruments/fx.py` (`FXForward`, `FXVanillaOption`, `FXBarrierOption`). Pricing and delta utilities in `valax/pricing/analytic/fx.py`: `garman_kohlhagen_price`, `fx_forward_price`, `fx_delta` (all three conventions), `strike_to_delta`, `delta_to_strike` (Newton-Raphson inversion for vol surface construction from delta quotes). All functions are differentiable — `jax.grad` gives the full set of FX Greeks including domestic rho, foreign rho, vanna, and volga.
 
+**Inputs and calibration.** Through `price()` an FX vanilla is priced under `ImpliedVolModel(surface_id)`: every input is a market object, read for the trade.
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $S$ | market, read at pricing time | the FX spot in the `MarketState` |
+| $r_d$, $r_f$ | market, read at pricing time | the zero rates to expiry of the domestic and foreign discount curves, so $F$ obeys covered interest parity on the curves themselves ([cross-currency bootstrap](../guide/curves.md#5-multi-curve-bootstrap)) |
+| $\sigma$ | market, read at pricing time | the FX vol surface at the trade's (strike, expiry), a SABR or SVI smile fitted on the strike grid implied by the broker's delta convention ([calibration guide § 2.3](../guide/calibration.md#23-fx-volatility)); calibrating directly in delta space is not built yet ([Calibration Chains, FX](calibration-chains.md#4-fx)) |
+
 ### 2.8 Hull-White One-Factor Short-Rate Model
 
 The Hull-White (1990) model is the **extended Vasicek** process, designed so that the initial discount curve is fit exactly. It is the workhorse of rates desks for callable bonds, puttable bonds, Bermudan swaptions, and any rate instrument with embedded optionality where an exact match to the initial curve matters.
@@ -289,8 +530,8 @@ $$
 | Parameter | Meaning | Typical range |
 |-----------|---------|---------------|
 | $a$ | Mean-reversion speed | 0.01–0.10 |
-| $\sigma$ | Short-rate volatility | 0.005–0.02 |
-| $\theta(t)$ | Time-dependent drift | Calibrated to initial curve |
+| $\sigma$ | Short-rate volatility (constant, or piecewise-constant $\sigma(t)$) | 0.005–0.02 |
+| $\theta(t)$ | Time-dependent drift | Fitted exactly to the initial curve (no solver) |
 
 The key feature is that $\theta(t)$ is a **free function**, not a scalar parameter. It is chosen to make the model-implied zero-coupon bond prices $P(0, T)$ match the initial market curve $P^M(0, T)$ exactly:
 
@@ -324,7 +565,7 @@ $$
 
 The unconditional short-rate variance is implemented as `hw_short_rate_variance`. One uncomfortable consequence: $r_t$ can be **negative** with non-zero probability. For rates that stayed negative in EUR/JPY/CHF markets post-2014 this was a feature; for USD pre-2008 it was a known limitation. Squared-Gaussian and shifted-lognormal extensions exist but are out of scope.
 
-**Jamshidian decomposition for European swaption pricing** (not yet implemented in VALAX):
+**Jamshidian decomposition for European swaption pricing** (`hw_swaption_price`; derivation in [Hull-White Swaptions](hull-white-swaptions.md)):
 
 Because the short rate is the single state variable, a European swaption can be decomposed into a portfolio of options on individual zero-coupon bonds. The decomposition hinges on the monotone dependence of each $P(T_0, T_i)$ on $r_{T_0}$, allowing the swaption strike to be converted into a single critical rate $r^*$ such that:
 
@@ -345,16 +586,24 @@ For callable and puttable bonds, backward induction rolls the bond cashflows bac
 
 **When to use Hull-White:**
 
-- Callable and puttable bonds (the primary driver — implemented in VALAX)
-- Bermudan swaptions (on the roadmap)
+- Callable and puttable bonds
+- Bermudan swaptions, calibrated per trade to their co-terminal Europeans
 - Any IR exotic where the initial curve must be matched exactly
 
 **When Hull-White is insufficient:**
 
-- Smile-sensitive products — HW has a single vol parameter, so the entire swaption vol grid cannot be fitted. G2++ (two-factor) partially addresses this. SABR or LMM with a vol surface is the smile-aware alternative.
-- Products sensitive to the distribution of forward rate curves, not just the short rate. LMM wins here.
+- Smile-sensitive products — HW is Gaussian with one volatility per time bucket, so it fits one strike per expiry at best: a piecewise-constant $\sigma(t)$ can fit a co-terminal strip exactly ([Time-Dependent Volatility](time-dependent-volatility.md)), but not the smile. [Cheyette](cheyette.md) adds skew; SABR on the cube is the smile-aware quoting alternative.
+- Products sensitive to the decorrelation of points on the curve, not just the short rate. [G2++](g2pp.md) or the LMM wins here.
 
-**VALAX implementation:** Model in `valax/models/hull_white.py` (`HullWhiteModel`, `hw_B`, `hw_bond_price`, `hw_short_rate_variance`). Trinomial tree construction and pricing in `valax/pricing/lattice/hull_white_tree.py` (`HullWhiteTree`, `build_hull_white_tree`, `price_callable_bond`, `price_puttable_bond`). Calibration to swaption surface (Jamshidian) is on the roadmap (P1.4 follow-up).
+**VALAX implementation:** Model in `valax/models/hull_white.py` (`HullWhiteModel`, `hw_B`, `hw_bond_price`, `hw_short_rate_variance`). Trinomial tree construction and pricing in `valax/pricing/lattice/hull_white_tree.py` (`HullWhiteTree`, `build_hull_white_tree`, `price_callable_bond`, `price_puttable_bond`). European swaptions by Jamshidian in `valax/pricing/analytic/hull_white_swaptions.py`; PDE and MC engines are in [Hull-White Finite Differences](hull-white-pde.md) and [Hull-White MC](hull-white-mc.md). Calibration in `valax/calibration/hull_white.py`.
+
+**Inputs and calibration.** The model is curve-free: `price()` binds the market curve, which fixes $\theta(t)$ exactly, and only $(a, \sigma(t))$ are calibrated, to swaptions.
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $P^M(0,T)$, hence $\theta(t)$ | market curve; $\theta(t)$ fitted exactly by construction | the discount curve (and, dual-curve, a projection curve) bound by `price()` ([curve bootstrap](../guide/curves.md#5-multi-curve-bootstrap), [Multi-Curve Short Rates](multi-curve-short-rate.md)) |
+| $a$, $\sigma$ (constant) | calibrated | `calibrate_hull_white` on a swaption surface or diagonal by Jamshidian, single- or dual-curve ([calibration guide § 6](../guide/calibration.md#6-dual-curve-rates-calibration-ois-discounting), [register](../applications/calibration-register.md#hull-white)) |
+| $\sigma(t)$ (piecewise-constant), $a$ held fixed | calibrated per trade | the trade's co-terminal swaptions, with targets read off the calibrated swaption cube (`swaption_basket_node`; [From Quotes to Risk](../guide/calibration-to-risk.md#rates-per-trade-model-calibration)); one bucket per co-terminal makes it an exact bootstrap ([register: basket](../applications/calibration-register.md#per-trade-short-rate-basket), [co-terminal bootstrap](../applications/calibration-register.md#per-trade-co-terminal-bootstrap), [Calibration Chains § I.10](calibration-chains.md#i10-per-trade-model-levels-and-the-vega-profile)) |
 
 ### 2.9 Two-Asset Correlated BSM and Spread Options
 
@@ -421,3 +670,11 @@ Kirk's formula is implemented in `valax/pricing/analytic/spread.py` as `kirk_pri
 **When MC is still required:** Path-dependent spread options (Asian spread, spread barrier, Bermudan spread) have no closed form and require correlated 2D Monte Carlo. VALAX's diffrax integration supports correlated Brownian motions directly via Cholesky factorization, though a packaged multi-asset MC payoff library is roadmap P2.2/P5.x.
 
 **VALAX implementation:** Instrument in `valax/instruments/options.py` (`SpreadOption`). Closed-form pricers in `valax/pricing/analytic/spread.py` (`margrabe_price`, `kirk_price`, `spread_option_price`).
+
+**Inputs and calibration.** Through `price()` a spread option is priced under `MultiAssetGBMModel` by Monte Carlo. Unlike the single-asset models, every input is given explicitly: nothing is read from the market at pricing time.
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $\sigma_1, \sigma_2$ | given explicitly | typically each asset's implied vol, read off its surface by the user |
+| $r$, $q_1, q_2$ | given explicitly | typically the discount curve's zero rate and each asset's dividend yield |
+| $\rho$ | given explicitly | **no calibrator**: usually a historical estimate, or implied from a quoted spread option |

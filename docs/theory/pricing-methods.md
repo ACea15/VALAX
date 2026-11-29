@@ -1,21 +1,20 @@
 [← Models & Theory index](index.md)
 
-# 5. Pricing Methods
+# 5. Underlying Numerical Engines
 
-VALAX implements four pricing methods. They compute the same risk-neutral expectation via different mathematical routes. Understanding when to use each is critical for production systems.
+VALAX computes the same risk-neutral expectation by four routes: closed forms,
+finite differences, Monte Carlo and lattices. This page derives each route and
+states its accuracy and stability properties. How to *use* each engine (its
+configuration, recipes and when to choose it) is on the solver guides under
+[Numerical Methods](../guide/numerical-methods/index.md), and which instruments
+each engine prices is the solver columns of the
+[coverage matrix](../applications/instrument-pricing.md#coverage-matrix). How
+gradients flow through each engine is on
+[Gradients § 4](gradients.md#4-through-time-stepping-and-fixed-points).
 
 ### 5.1 Analytical (Closed-Form)
 
-**When available:** For specific model-payoff combinations where the expectation $\mathbb{E}^{\mathbb{Q}}[e^{-rT}g(S_T)]$ can be evaluated in closed form.
-
-| Model | Payoff | Formula | VALAX function |
-|-------|--------|---------|----------------|
-| BSM | European call/put | Black-Scholes | `black_scholes_price` |
-| BSM (forward) | European on forward | Black-76 | `black76_price` |
-| Normal | European on forward | Bachelier | `bachelier_price` |
-| SABR | European (via implied vol) | Hagan + Black-76 | `sabr_price` |
-| Any | ZCB, coupon bond | Discounted cashflows | `fixed_rate_bond_price` |
-| Any | Swap | Cashflow identity | `swap_price` |
+**When available:** For specific model-payoff combinations where the expectation $\mathbb{E}^{\mathbb{Q}}[e^{-rT}g(S_T)]$ can be evaluated in closed form: a European payoff under a model whose terminal distribution is known (lognormal: Black-Scholes, Black-76; normal: Bachelier), an asymptotic implied-vol expansion fed into one of those (SABR via Hagan), or a payoff that is linear in discount factors (bonds and swaps, by static replication with zero-coupon bonds). The models themselves are derived in [Stochastic Models](stochastic-models.md); the engines and their conventions are in the [Analytical Pricing guide](../guide/analytical.md).
 
 **Advantages:** Exact (to machine precision), instantaneous computation, trivially differentiable.
 
@@ -55,6 +54,73 @@ where $\mathcal{L}$ is the spatial differential operator. This gives:
 Each time step requires solving a **tridiagonal linear system**, handled efficiently by `lineax` in VALAX.
 
 **Rannacher start-up:** Crank-Nicolson can produce spurious oscillations near a payoff discontinuity (digital) or kink (vanilla at the strike), which contaminate the second-order Greeks $\Gamma$ and vega. The remedy is **Rannacher start-up**: replace the first 2–4 CN steps with fully-implicit (backward-Euler, $\theta = 1$) steps. Backward Euler is strongly damping — it annihilates the high-frequency modes that CN merely propagates — after which CN resumes to recover second-order accuracy. This is essential for digitals (whose terminal data is a step) and barriers, and cheap insurance for vanillas.
+
+The figure makes the oscillation visible. It solves the Black-Scholes PDE for a one-year at-the-money call on 300 log-spot nodes with only 10 time steps, which is coarse in time relative to the space step, and reads gamma off the grid. Pure Crank–Nicolson rings around the strike, where the payoff's kink lives, with spikes about ten times the true peak gamma (the axis is clipped; hover for values); two Rannacher steps remove the ringing, and gamma follows the analytic curve to about 1% of its peak. The price itself barely changes; the damage is in the second derivative.
+
+```python exec="on" html="on" source="tabbed-right" title="rannacher_plot.py"
+import numpy as np
+import plotly.graph_objects as go
+from _figures import ACCENT, BLUE, cached, render
+
+
+@cached
+def cn_gamma():
+    import jax
+    import jax.numpy as jnp
+
+    from valax.instruments.options import EuropeanOption
+    from valax.models import BlackScholesModel
+    from valax.pricing.analytic.black_scholes import black_scholes_price
+    from valax.pricing.pde.boundary import bs_european_boundary
+    from valax.pricing.pde.coefficients import bs_operator
+    from valax.pricing.pde.grids import uniform_log_spot_grid
+    from valax.pricing.pde.schemes import solve_backward_1d
+    from valax.pricing.pde.terminal import vanilla_terminal
+
+    S, vol, r, q = jnp.array(100.0), jnp.array(0.2), jnp.array(0.05), jnp.array(0.0)
+    option = EuropeanOption(strike=jnp.array(100.0), expiry=jnp.array(1.0), is_call=True)
+    model = BlackScholesModel(vol=vol, rate=r, dividend=q)
+
+    # The layers pde_price is built from, kept so the whole grid solution is visible.
+    grid = uniform_log_spot_grid(S, vol, option.expiry, n=300, half_width=5.0)
+    operator = bs_operator(model, grid)
+    boundary = bs_european_boundary(grid, option.strike, r, q, True)
+    terminal = vanilla_terminal(grid, option.strike, True)
+
+    def grid_gamma(rannacher_steps):
+        V = solve_backward_1d(operator, boundary, terminal, expiry=option.expiry, n_time=10,
+                              theta=0.5, rannacher_steps=rannacher_steps)
+        x, h = grid.nodes, grid.nodes[1] - grid.nodes[0]
+        V_x = (V[2:] - V[:-2]) / (2 * h)
+        V_xx = (V[2:] - 2 * V[1:-1] + V[:-2]) / h ** 2
+        return jnp.exp(x[1:-1]), (V_xx - V_x) / jnp.exp(2 * x[1:-1])   # Γ = (V_xx − V_x) / S²
+
+    spots, gamma_cn = grid_gamma(0)
+    _, gamma_rannacher = grid_gamma(2)
+    price = lambda s: black_scholes_price(option, s, vol, r, q)
+    gamma_exact = jax.vmap(jax.grad(jax.grad(price)))(spots)
+    return dict(S=spots, cn=gamma_cn, rannacher=gamma_rannacher, exact=gamma_exact)
+
+
+d = cn_gamma()
+window = (d["S"] > 60) & (d["S"] < 160)
+err = {k: np.abs(d[k] - d["exact"])[window].max() for k in ("cn", "rannacher")}
+# Self-check: Rannacher removes most of the Crank–Nicolson ringing in gamma.
+assert err["cn"] > 5 * err["rannacher"], err
+
+S = d["S"][window]
+fig = go.Figure([
+    go.Scatter(x=S, y=d["cn"][window], name="Crank–Nicolson", line=dict(color=ACCENT, width=1.5)),
+    go.Scatter(x=S, y=d["rannacher"][window], name="CN + 2 Rannacher steps", line=dict(color=BLUE, width=2.5)),
+    go.Scatter(x=S, y=d["exact"][window], name="analytic Γ", line=dict(color="white", dash="dash", width=1)),
+])
+fig.add_vline(x=100, line=dict(color="rgba(255,255,255,0.25)", dash="dot"),
+              annotation_text="strike", annotation_position="top")
+fig.update_xaxes(title_text="spot")
+fig.update_yaxes(title_text="gamma (axis clipped)", range=[-0.03, 0.06])
+fig.update_layout(legend=dict(x=0.62, y=0.98))
+print(render(fig, height=430))
+```
 
 #### Early exercise as a free-boundary problem
 
@@ -115,9 +181,9 @@ The operator coefficients are no longer constant along the grid: at each node $(
 
 The finite domain requires boundary conditions on the truncated edges. VALAX uses three families: **Dirichlet** (a fixed value — barrier levels, and deep-ITM/OTM Black-Scholes asymptotics), **Neumann** (a fixed first derivative — value linear in $S$ at the far field), and a **linearity / PDE-at-boundary** condition ($\partial_{xx}V = 0$, the robust choice for the variance axis in Heston where no simple asymptotic is available). Continuously-monitored barriers are imposed as an **absorbing Dirichlet boundary** at the barrier level rather than only through the terminal payoff.
 
-**When to use:** low-dimensional problems (one underlying, or one spot plus one variance factor) where you want the full solution surface, and especially early-exercise, barrier, and digital features where a backward grid with an absorbing boundary and Rannacher start-up beats MC and CRR. Faster than MC for $d \le 2$; the curse of dimensionality makes it impractical for $d > 3$, where Monte Carlo takes over.
+**Dimension.** A grid with $n$ nodes per axis has $n^d$ nodes, so the cost grows exponentially with the number of state variables $d$. Finite differences are the most accurate method for $d \le 2$ and become impractical beyond $d = 3$, where Monte Carlo's dimension-free error rate (§5.3) wins.
 
-**VALAX implementation:** `valax/pricing/pde/` — 1-D θ-schemes (CN / implicit, Rannacher start-up) and 2-D ADI (Douglas / Craig–Sneyd / Hundsdorfer–Verwer), each a `jax.lax.scan` backward loop over `lineax` tridiagonal solves, with penalty (American) and projection (Bermudan / callable) early exercise and an `(instrument, model)` recipe dispatcher reachable through `price(..., method="pde")`; `pde_price` remains the 1-D Black–Scholes European kernel. The architecture is in the [PDE design doc](../architecture/pde-design.md), usage in the [PDE guide](../guide/pde.md), and which instruments it prices in the PDE column of the [coverage matrix](../applications/instrument-pricing.md#coverage-matrix).
+Usage, configuration and recipes are in the [PDE guide](../guide/pde.md); the solver architecture in the [PDE design doc](../architecture/pde-design.md).
 
 ### 5.3 Monte Carlo Simulation
 
@@ -137,7 +203,65 @@ $$
 
 where $\sigma_g$ is the standard deviation of the payoff. This is **independent of dimension** — the key advantage of MC over PDE/lattice methods. To halve the error, quadruple the number of paths.
 
-**SDE discretization** (handled by diffrax in VALAX):
+**Error = noise + bias.** The $1/\sqrt{N}$ rate governs only the *noise*. A time-discretised path also carries a *bias* that no number of paths removes, so the total error falls as $1/\sqrt{N}$ until it meets the bias floor and then stops. The figure prices an at-the-money one-year call under Black-Scholes with VALAX's Euler path generator, 32 independent seeds per path count: with 20 time steps the RMS error tracks $\sigma_g/\sqrt{N}$ all the way down, while with a single step it flattens at the discretisation bias. Past that point, extra paths buy nothing; only more time steps (or an exact scheme) do.
+
+```python exec="on" html="on" source="tabbed-right" title="mc_convergence_plot.py"
+import numpy as np
+import plotly.graph_objects as go
+from _figures import ACCENT, BLUE, cached, n, render
+
+
+@cached
+def mc_convergence(max_log2, n_seeds):
+    import jax
+    import jax.numpy as jnp
+
+    from valax.instruments.options import EuropeanOption
+    from valax.models import BlackScholesModel
+    from valax.pricing.analytic.black_scholes import black_scholes_price
+    from valax.pricing.mc.engine import MCConfig, mc_price
+
+    S, vol, r, q = jnp.array(100.0), jnp.array(0.2), jnp.array(0.05), jnp.array(0.0)
+    option = EuropeanOption(strike=jnp.array(100.0), expiry=jnp.array(1.0), is_call=True)
+    model = BlackScholesModel(vol=vol, rate=r, dividend=q)
+    exact = black_scholes_price(option, S, vol, r, q)
+    keys = jax.random.split(jax.random.PRNGKey(0), n_seeds)
+
+    Ns = [2 ** k for k in range(7, max_log2 + 1)]
+    errors = {}
+    for steps in (1, 20):
+        errors[steps] = jnp.stack([
+            jax.vmap(lambda key: mc_price(option, S, model, MCConfig(n_paths=N, n_steps=steps), key))(keys)
+            for N in Ns
+        ]) - exact                                   # shape (n_N, n_seeds)
+    return dict(N=jnp.array(Ns), err1=errors[1], err20=errors[20])
+
+
+d = mc_convergence(n(15, 12), n(32, 16))
+N = d["N"]
+rmse = {s: np.sqrt((d[f"err{s}"] ** 2).mean(axis=1)) for s in (1, 20)}
+sigma_g = d["err20"][-1].std() * np.sqrt(N[-1])        # payoff std, from the largest N
+noise = sigma_g / np.sqrt(N)
+bias1 = d["err1"][-1].mean()
+# Self-checks: 20 steps is noise-limited; the 1-step bias is significant across seeds.
+err1 = d["err1"][-1]
+assert rmse[20][-1] < 2 * noise[-1]
+assert abs(err1.mean()) > 3 * err1.std() / np.sqrt(len(err1))
+
+fig = go.Figure([
+    go.Scatter(x=N, y=noise, name="σ_g / √N (noise only)", line=dict(color="white", dash="dash", width=1)),
+    go.Scatter(x=N, y=rmse[20], name="20 time steps", mode="lines+markers", line=dict(color=BLUE, width=2.5)),
+    go.Scatter(x=N, y=rmse[1], name="1 time step", mode="lines+markers", line=dict(color=ACCENT, width=2.5)),
+    go.Scatter(x=N, y=np.full(len(N), abs(bias1)), name=f"1-step bias ≈ {abs(bias1):.2f}",
+               line=dict(color=ACCENT, dash="dot", width=1)),
+])
+fig.update_xaxes(type="log", title_text="number of paths N")
+fig.update_yaxes(type="log", title_text="RMS pricing error (32 seeds)")
+fig.update_layout(legend=dict(x=0.62, y=0.98))
+print(render(fig, height=430))
+```
+
+**SDE discretization:**
 
 For $dS = \mu(S)\,dt + \sigma(S)\,dW$:
 
@@ -145,24 +269,19 @@ For $dS = \mu(S)\,dt + \sigma(S)\,dW$:
 |--------|-------------|------------|-------|
 | Euler-Maruyama | 0.5 | 1.0 | Simplest, may need small $\Delta t$ |
 | Milstein | 1.0 | 1.0 | Adds $\frac{1}{2}\sigma\sigma'(\Delta W^2 - \Delta t)$ correction |
-| SRA (Splitting) | 1.5 | 2.0 | Used by diffrax for higher accuracy |
 
-VALAX uses diffrax's Euler-Maruyama for the linear-coefficient GBM and SABR SDEs (where Euler is unbiased), and a bespoke `jax.lax.scan` implementation of Andersen's (2008) Quadratic-Exponential scheme for the Heston variance process (where naïve Euler-with-reflection acquires bias at the absorbing boundary). See §2.4 for details on the QE algorithm.
+*Strong* order measures pathwise error (what matters for path-dependent payoffs and pathwise Greeks); *weak* order measures the error of expectations (what matters for a European price). Euler is exact for SDEs whose coefficients make the log-process Gaussian (GBM in log-space). Where a process has an exactly-sampleable transition, simulating it exactly removes the discretisation bias altogether: the Gaussian short-rate models are simulated from their conditional moments ([Hull-White MC](hull-white-mc.md)), and the Heston variance by Andersen's (2008) Quadratic-Exponential scheme, where naïve Euler-with-reflection is biased at the zero boundary (§2.4). Which scheme each path generator uses is in the [Monte Carlo guide](../guide/monte-carlo.md#3-path-generators-low-level).
 
-**Variance reduction** (not yet implemented — planned):
+**Variance reduction.** The error $\sigma_g/\sqrt{N}$ can be cut by reducing $\sigma_g$ instead of increasing $N$:
 
-| Technique | Idea | Typical improvement |
-|-----------|------|---------------------|
-| Antithetic variates | Use $W$ and $-W$ paths | 2x for smooth payoffs |
-| Control variates | Subtract a known-mean quantity | 5–50x if good control exists |
-| Importance sampling | Sample more from important regions | Problem-specific |
-| Stratified sampling | Force even coverage of $W$ distribution | $\sqrt{N}$ improvement |
+- **Antithetic variates** average $g(W)$ and $g(-W)$. The pair has variance $\tfrac12(\sigma_g^2 + \mathrm{Cov}[g(W), g(-W)])$, which is small when $g$ is close to monotone in $W$.
+- **Control variates** estimate $\mathbb{E}[g - \beta(h - \mathbb{E}h)]$ for a correlated $h$ with known mean (a Black-Scholes price under a stochastic-vol model). The optimal $\beta = \mathrm{Cov}(g, h)/\mathrm{Var}(h)$ reduces the variance by the factor $1 - \rho_{gh}^2$.
+- **Importance sampling** draws from a measure that puts more mass where the payoff is large and reweights by the Radon–Nikodym derivative ([Girsanov, § 1.3](foundations.md#13-girsanovs-theorem-and-measure-change)).
+- **Stratified and quasi-random sampling** replace i.i.d. draws by evenly spread ones, improving the rate towards $O(1/N)$ for smooth integrands.
 
-**When to use:** High-dimensional problems (multi-asset, path-dependent, stochastic vol), exotic payoffs (Asian, barrier, autocallable, Bermudan via LSM). MC is the only feasible method for dimensions $> 3$.
+None is built yet; status is on the [Monte Carlo guide](../guide/monte-carlo.md#8-variance-reduction-planned) and the [roadmap](../roadmap.md#57-monte-carlo-variance-reduction).
 
-**VALAX implementation:** Path generation in `valax/pricing/mc/paths.py` (GBM, Heston), `valax/pricing/mc/sabr_paths.py` (SABR), `valax/pricing/mc/lmm_paths.py` (LMM). Payoffs in `valax/pricing/mc/payoffs.py` and `valax/pricing/mc/rate_payoffs.py`. Engine in `valax/pricing/mc/engine.py`. Bermudan (LSM) in `valax/pricing/mc/bermudan.py`.
-
-**Differentiability note:** VALAX computes MC Greeks via the **pathwise method** — `jax.grad` differentiates through the entire simulation. This works when the payoff is continuous (or smoothed). For discontinuous payoffs (digital, barrier), the paths must be smoothed (e.g., sigmoid approximation to indicator functions in `valax/pricing/mc/payoffs.py`) or the **likelihood ratio method** (score function estimator) should be used instead. The likelihood ratio method is not yet implemented.
+Usage, path generators and payoffs are in the [Monte Carlo guide](../guide/monte-carlo.md). Monte Carlo Greeks are pathwise ([Greeks § 6.3](greeks.md#63-pathwise-method-for-mc-greeks)); what breaks for discontinuous payoffs and the fixes are on [Gradients § 2](gradients.md#2-where-plain-autodiff-breaks).
 
 ### 5.4 Lattice (Binomial Trees)
 
@@ -199,10 +318,58 @@ $$
 
 **Convergence:** The CRR tree converges to the Black-Scholes price as $n \to \infty$, with rate $O(1/n)$. However, convergence oscillates between even and odd $n$ (because the strike alignment with the grid alternates). Odd/even averaging or the Leisen-Reimer parameterization smooths this.
 
+The figure prices an at-the-money one-year call with `binomial_price` for every $n$ from 10 to 100. Odd and even trees land on opposite sides of the Black-Scholes price (left), and the envelope of the absolute error shrinks like $1/n$ (right, log-log). Averaging the two neighbouring trees cancels most of the oscillation, which is why "odd/even averaging" is the cheap fix.
+
+```python exec="on" html="on" source="tabbed-right" title="crr_convergence_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, TEAL, cached, n, render
+
+
+@cached
+def crr_convergence(n_max):
+    import jax.numpy as jnp
+
+    from valax.instruments.options import EuropeanOption
+    from valax.pricing.analytic.black_scholes import black_scholes_price
+    from valax.pricing.lattice.binomial import BinomialConfig, binomial_price
+
+    S, vol, r, q = jnp.array(100.0), jnp.array(0.2), jnp.array(0.05), jnp.array(0.0)
+    option = EuropeanOption(strike=jnp.array(100.0), expiry=jnp.array(1.0), is_call=True)
+    steps = list(range(10, n_max + 1))
+    tree = jnp.array([binomial_price(option, S, vol, r, q, BinomialConfig(n_steps=k)) for k in steps])
+    return dict(n=jnp.array(steps), error=tree - black_scholes_price(option, S, vol, r, q))
+
+
+d = crr_convergence(n(100, 40))
+steps, err = d["n"], d["error"]
+odd, even = steps % 2 == 1, steps % 2 == 0
+averaged = 0.5 * (err[1:] + err[:-1])                    # neighbouring trees averaged
+# Self-checks: odd and even trees straddle the exact price; the error shrinks with n.
+assert np.all(np.sign(err[odd]) != np.sign(err[even][: odd.sum()]))
+assert np.abs(err[-2:]).max() < np.abs(err[:2]).max() / 3
+
+fig = make_subplots(rows=1, cols=2, horizontal_spacing=0.1,
+                    subplot_titles=["signed error", "absolute error (log-log)"])
+fig.add_scatter(x=steps[odd], y=err[odd], mode="markers", name="odd n", marker=dict(color=ACCENT), row=1, col=1)
+fig.add_scatter(x=steps[even], y=err[even], mode="markers", name="even n", marker=dict(color=BLUE), row=1, col=1)
+fig.add_scatter(x=steps[1:], y=averaged, name="odd/even average", line=dict(color=TEAL, width=2), row=1, col=1)
+fig.add_scatter(x=steps, y=np.abs(err), mode="markers", name="|error|", marker=dict(color="white", size=4),
+                showlegend=False, row=1, col=2)
+c = np.abs(err[0]) * steps[0]
+fig.add_scatter(x=steps, y=c / steps, name="C / n", line=dict(color="white", dash="dash", width=1), row=1, col=2)
+fig.update_xaxes(title_text="tree steps n", row=1, col=1)
+fig.update_xaxes(title_text="tree steps n", type="log", row=1, col=2)
+fig.update_yaxes(title_text="tree − Black-Scholes", row=1, col=1)
+fig.update_yaxes(type="log", row=1, col=2)
+fig.update_layout(legend=dict(orientation="h", y=1.15))
+print(render(fig, height=430))
+```
+
 **Connection to PDE:** The binomial tree is mathematically equivalent to an **explicit finite difference scheme** for the Black-Scholes PDE on a $(t, \ln S)$ grid. The CRR parameters correspond to specific grid spacings. This explains why trees and PDE methods give the same answer.
 
-**When to use:** American/Bermudan options on a single underlying (natural backward induction). Pedagogically clear. Limited to low dimensions (multi-asset trees have exponential node growth).
- 
-**VALAX implementation:** `valax/pricing/lattice/binomial.py` (`binomial_price`). Supports European and American exercise. Uses `jax.lax.scan` for backward induction. Greeks via `jax.grad` through the entire tree computation.
+**Dimension.** A recombining tree on $d$ factors has $O(n^d)$ nodes per step, like a grid, so trees share the PDE's limit to low dimension.
+
+Usage, the trees VALAX ships and when to choose one are in the [Binomial Trees guide](../guide/lattice.md).
 
 **Short-rate trinomial trees:** the Hull-White trinomial tree (`valax/pricing/lattice/hull_white_tree.py`) and its general form for a time-dependent $\sigma(t)$, including how it differs from the classical Hull & White (1994) construction, are derived in [Time-Dependent Volatility §4.4](time-dependent-volatility.md#44-the-general-hull-white-trinomial-tree).

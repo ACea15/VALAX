@@ -26,11 +26,7 @@ $$
 
 This requires choosing $h$ (too large = truncation error; too small = floating-point cancellation), computing the price twice per Greek, and scales linearly with the number of risk factors.
 
-VALAX uses **automatic differentiation** (*autodiff*) via `jax.grad`, which computes exact derivatives (to floating-point round-off) by applying the chain rule through the computational graph of the pricing function. JAX offers two modes:
-
-**Forward mode** (`jax.jvp`): propagates derivatives forward through the computation. One pass gives the directional derivative $\partial V / \partial x_i$ along a single input $x_i$. Efficient when there are few inputs and many outputs.
-
-**Reverse mode** (`jax.vjp`, backpropagation): propagates derivatives backward from the output. One pass gives $\partial V / \partial x_i$ for *all* inputs. Efficient when there is one output (a price) and many inputs (all risk factors). This is what `jax.grad` uses, and in quantitative finance it is called **AAD** — *adjoint algorithmic differentiation*.
+VALAX uses **automatic differentiation** (*autodiff*) via `jax.grad`, which computes exact derivatives (to floating-point round-off) by applying the chain rule through the computational graph of the pricing function. Reverse mode returns every first-order Greek in one backward pass, at about 2–4× the cost of the price, against $2N$ prices for $N$ Greeks by central differences; higher-order Greeks are nested derivatives (`jax.grad(jax.grad(price_fn))` is gamma). How the derivative crosses each part of a computation — explicit code, a solve (the implicit function theorem), Monte Carlo and PDE time stepping, a chain of calibrations — is the subject of [Gradients: How Sensitivities Flow](gradients.md).
 
 !!! info "Terminology used throughout these docs"
 
@@ -52,12 +48,8 @@ VALAX uses **automatic differentiation** (*autodiff*) via `jax.grad`, which comp
     chain, and the **autodiff path** (`quote_risk_autodiff`), which is
     `jax.grad` through the whole `calibrate_market` call, each solver
     contributing its own implicit adjoint. See
-    [From Quotes to Risk](../guide/calibration-to-risk.md) and
-    [Calibration Chains § I.5](calibration-chains.md#i5-two-independent-derivatives).
-
-**Cost:** One reverse-mode (AAD) pass costs approximately 2–4x the cost of the forward evaluation. This gives *all* first-order Greeks simultaneously — versus $2N$ evaluations for $N$ Greeks via central finite differences.
-
-**Higher-order Greeks** use nested differentiation: `jax.grad(jax.grad(price_fn))` gives gamma. Each level is exact; a full $N \times N$ Hessian (`jax.hessian`, forward-over-reverse) costs about $N$ reverse passes.
+    [Gradients § 6](gradients.md#6-two-routes-one-answer) and
+    [From Quotes to Risk](../guide/calibration-to-risk.md).
 
 **VALAX implementation:** `valax/greeks/autodiff.py` provides `greeks()` (all Greeks at once) and `greek()` (single Greek by name). These are thin wrappers around `jax.grad` with appropriate `argnums` selection. Because every VALAX data structure is a JAX pytree, differentiation works through curves (`DiscountCurve`), surfaces, and model parameters — giving key-rate durations, surface sensitivities, and model parameter Greeks automatically.
 

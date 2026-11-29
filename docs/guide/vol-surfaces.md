@@ -100,55 +100,68 @@ model and the dots are the noisy quotes it was fitted to. Drag to rotate,
 scroll to zoom, and hover for values.
 
 ```python exec="on" html="on" source="tabbed-right" title="sabr_surface_plot.py"
-import jax
-import jax.numpy as jnp
 import plotly.graph_objects as go
+from _figures import ACCENT, cached, render  # docs helpers: disk cache + theme
 
-import valax
-from valax.calibration import calibrate_market
-from valax.market import EquityWorldSpec, SeedRegistry, default_config, equity_snapshot
 
-# 1. Truth -> noisy quotes -> calibrated SABR surface
-registry = SeedRegistry(master_seed=7, library_version=valax.__version__)
-spec = EquityWorldSpec(
-    expiries=(0.25, 0.5, 1.0, 1.5, 2.0, 3.0),
-    moneyness=(0.7, 0.8, 0.9, 0.95, 1.0, 1.05, 1.1, 1.2, 1.3),
-)
-snap, world = equity_snapshot(registry, default_config(), spec, vol_bp_noise=25.0)
-calibrated = calibrate_market(snap.chain, snap.quotes, snap.fixed, strict=True)
-surface = calibrated.market.surfaces[spec.surface_id]
+@cached
+def sabr_surface():
+    import jax
+    import jax.numpy as jnp
 
-# 2. Evaluate the surface on a dense (expiry, moneyness) grid — vmapped
-expiries = jnp.asarray(spec.expiries)
-T = jnp.linspace(expiries[0], expiries[-1], 40)
-m = jnp.linspace(spec.moneyness[0], spec.moneyness[-1], 50)
-K = jnp.interp(T, expiries, world.forwards)[:, None] * m[None, :]
-vols = jax.vmap(jax.vmap(surface, in_axes=(0, None)))(K, T)
+    import valax
+    from valax.calibration import calibrate_market
+    from valax.market import EquityWorldSpec, SeedRegistry, default_config, equity_snapshot
 
-# 3. The quotes the surface was fitted to
-quote_keys = snap.parts["smile"].vol_keys
-quoted = jnp.array([[snap.quotes[k] for k in row] for row in quote_keys])
-q_m, q_t = jnp.meshgrid(jnp.asarray(spec.moneyness), expiries)
+    # 1. Truth -> noisy quotes -> calibrated SABR surface
+    registry = SeedRegistry(master_seed=7, library_version=valax.__version__)
+    spec = EquityWorldSpec(
+        expiries=(0.25, 0.5, 1.0, 1.5, 2.0, 3.0),
+        moneyness=(0.7, 0.8, 0.9, 0.95, 1.0, 1.05, 1.1, 1.2, 1.3),
+    )
+    snap, world = equity_snapshot(registry, default_config(), spec, vol_bp_noise=25.0)
+    calibrated = calibrate_market(snap.chain, snap.quotes, snap.fixed, strict=True)
+    surface = calibrated.market.surfaces[spec.surface_id]
+
+    # 2. Evaluate the surface on a dense (expiry, moneyness) grid — vmapped
+    expiries = jnp.asarray(spec.expiries)
+    T = jnp.linspace(expiries[0], expiries[-1], 40)
+    m = jnp.linspace(spec.moneyness[0], spec.moneyness[-1], 50)
+    K = jnp.interp(T, expiries, world.forwards)[:, None] * m[None, :]
+    vols = jax.vmap(jax.vmap(surface, in_axes=(0, None)))(K, T)
+
+    # 3. The quotes the surface was fitted to, and the fit residual at each
+    quote_keys = snap.parts["smile"].vol_keys
+    quoted = jnp.array([[snap.quotes[k] for k in row] for row in quote_keys])
+    fitted = jnp.array([[surface(k, t) for k in ks]
+                        for ks, t in zip(world.strikes, expiries)])
+    q_m, q_t = jnp.meshgrid(jnp.asarray(spec.moneyness), expiries)
+    return dict(m=m, T=T, vols=vols, q_m=q_m, q_t=q_t, quoted=quoted,
+                max_resid_bp=1e4 * jnp.max(jnp.abs(fitted - quoted)))
+
+
+d = sabr_surface()
+# Self-check: 25 bp of quote noise, so a sound fit sits within a few sigma.
+assert d["max_resid_bp"] < 100, d["max_resid_bp"]
 
 fig = go.Figure([
     go.Surface(
-        x=m, y=T, z=100 * vols, colorscale="Viridis", opacity=0.9,
+        x=d["m"], y=d["T"], z=100 * d["vols"], colorscale="Viridis", opacity=0.9,
         colorbar=dict(title="vol %"), name="calibrated SABR",
         hovertemplate="K/F %{x:.2f}<br>T %{y:.2f}y<br>vol %{z:.2f}%<extra></extra>",
     ),
     go.Scatter3d(
-        x=q_m.ravel(), y=q_t.ravel(), z=100 * quoted.ravel(), mode="markers",
-        marker=dict(size=3, color="#ffb300"), name="noisy quotes",
+        x=d["q_m"].ravel(), y=d["q_t"].ravel(), z=100 * d["quoted"].ravel(),
+        mode="markers", marker=dict(size=3, color=ACCENT), name="noisy quotes",
         hovertemplate="quote<br>K/F %{x:.2f}<br>T %{y:.2f}y<br>vol %{z:.2f}%<extra></extra>",
     ),
 ])
 fig.update_layout(
-    template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", height=520,
     margin=dict(l=0, r=0, t=10, b=0), legend=dict(x=0.01, y=0.99),
     scene=dict(xaxis_title="moneyness K/F", yaxis_title="expiry (y)",
                zaxis_title="implied vol (%)"),
 )
-print(fig.to_html(full_html=False, include_plotlyjs="cdn"))
+print(render(fig, height=520))
 ```
 
 ## SVI Surface
@@ -190,6 +203,97 @@ SVI interpolates **total variance** (not implied vol) linearly across expiries. 
 | $\sigma$ | Smoothing at the vertex | $\sigma > 0$ |
 
 **When to use:** Equity options desks. SVI fits market smiles well with only 5 parameters, extrapolates cleanly, and can in principle be constrained for arbitrage-freeness (not yet implemented — a constrained KKT level is on the roadmap). The linear wings match the Roger Lee moment formula for extreme strikes.
+
+### Seeing it: SABR and SVI on the same quotes
+
+Both surfaces are fitted to the same noisy smiles: a synthetic market whose
+true smile is SABR, quoted at 13 strikes from 60% to 150% of the forward with
+10 vol-bp of noise. The top row shows the quotes, both fits and the truth; the
+bottom row the fit residuals in vol bp. Outside the shaded quoted range each
+model extrapolates by its own wing shape. What to look for:
+
+- **Inside the quotes, both fit to the noise.** Residuals scatter within about
+  ±25 bp for both models; neither has a systematic pattern the other avoids.
+- **Outside, they part ways.** SVI's total variance is linear in log-moneyness
+  in the wings (the Roger Lee bound), while SABR's Hagan expansion follows its
+  own asymptotics; at 45% of the forward the two differ by up to about a vol
+  point. The models agree where there are quotes and disagree where there are
+  none, which is where exotics with wing exposure take their risk.
+
+On this wide strike range the longer-dated SVI slices can report
+non-convergence even though their residuals sit at the noise level (here at
+20–30 bp of noise, and for other seeds already at 10 bp); the evidence is
+recorded in the
+[calibration register](../applications/calibration-register.md#svi-slice-and-surface).
+
+```python exec="on" html="on" source="tabbed-right" title="sabr_vs_svi_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, cached, render
+
+
+@cached
+def sabr_vs_svi():
+    import jax
+    import jax.numpy as jnp
+
+    import valax
+    from valax.market import EquityWorldSpec, SeedRegistry, default_config, equity_snapshot
+    from valax.surfaces import calibrate_sabr_surface, calibrate_svi_surface
+
+    registry = SeedRegistry(master_seed=3, library_version=valax.__version__)
+    spec = EquityWorldSpec(expiries=(0.25, 1.0, 3.0),
+                           moneyness=tuple(np.round(np.linspace(0.6, 1.5, 13), 3)))
+    snap, world = equity_snapshot(registry, default_config(), spec, vol_bp_noise=10.0)
+    T = jnp.asarray(spec.expiries)
+    strikes = [world.strikes[i] for i in range(len(T))]
+    quoted = [jnp.array([snap.quotes[k] for k in row]) for row in snap.parts["smile"].vol_keys]
+
+    sabr = calibrate_sabr_surface(strikes, quoted, world.forwards, T, fixed_beta=0.5).check().value
+    svi = calibrate_svi_surface(strikes, quoted, world.forwards, T).check().value
+
+    m_dense = jnp.linspace(0.45, 1.8, 120)
+    out = dict(T=T, m_quoted=jnp.asarray(spec.moneyness), m_dense=m_dense, quoted=jnp.stack(quoted))
+    for name, surf in (("sabr", sabr), ("svi", svi), ("true", world.smile)):
+        out[name] = jnp.stack([jax.vmap(lambda k: surf(k, t))(f * m_dense)
+                               for f, t in zip(world.forwards, T)])
+        out[f"{name}_at_quotes"] = jnp.stack([jax.vmap(lambda k: surf(k, t))(ks)
+                                              for ks, t in zip(strikes, T)])
+    return out
+
+
+d = sabr_vs_svi()
+resid = {m: 1e4 * (d[f"{m}_at_quotes"] - d["quoted"]) for m in ("sabr", "svi")}
+# Self-check: both fits sit within a few noise sigmas (10 bp) of every quote.
+for m, r in resid.items():
+    assert np.sqrt((r ** 2).mean()) < 25, (m, np.sqrt((r ** 2).mean()))
+
+n = len(d["T"])
+fig = make_subplots(rows=2, cols=n, shared_xaxes=True, row_heights=[0.7, 0.3],
+                    vertical_spacing=0.06, horizontal_spacing=0.05,
+                    subplot_titles=[f"T = {t:g}Y" for t in d["T"]])
+lo, hi = d["m_quoted"].min(), d["m_quoted"].max()
+for i in range(n):
+    col, first = i + 1, i == 0
+    fig.add_vrect(x0=lo, x1=hi, fillcolor="white", opacity=0.04, line_width=0, row=1, col=col)
+    fig.add_scatter(x=d["m_quoted"], y=100 * d["quoted"][i], mode="markers", name="quotes",
+                    marker=dict(color="white", size=6), showlegend=first, legendgroup="q",
+                    row=1, col=col)
+    for m, label, color in (("sabr", "SABR fit", ACCENT), ("svi", "SVI fit", BLUE)):
+        fig.add_scatter(x=d["m_dense"], y=100 * d[m][i], name=label, line=dict(color=color, width=2),
+                        showlegend=first, legendgroup=m, row=1, col=col)
+        fig.add_scatter(x=d["m_quoted"], y=resid[m][i], mode="markers+lines", name=label,
+                        marker=dict(color=color, size=5), line=dict(color=color, width=1),
+                        showlegend=False, legendgroup=m, row=2, col=col)
+    fig.add_scatter(x=d["m_dense"], y=100 * d["true"][i], name="true smile",
+                    line=dict(color="white", width=1, dash="dash"), opacity=0.5,
+                    showlegend=first, legendgroup="t", row=1, col=col)
+    fig.update_xaxes(title_text="K / F", row=2, col=col)
+fig.update_yaxes(title_text="implied vol (%)", row=1, col=1)
+fig.update_yaxes(title_text="fit − quote (bp)", row=2, col=1)
+fig.update_layout(legend=dict(orientation="h", y=1.12))
+print(render(fig, height=560))
+```
 
 ## Cap → caplet (optionlet) stripping (rates)
 

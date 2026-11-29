@@ -8,13 +8,8 @@ landed — the generators, observation layer, and arbitrage-injection
 stress tools that drive the library end-to-end without any external
 data source.
 
-The page is organised around the six-stage workflow:
-
-```
-Stage 1  Ground truth     →  Stage 2  Observations  →  Stage 3  Calibration
-                                                            ↓
-Stage 6  Risk          ←  Stage 5  Pricing & Greeks  ←  Stage 4  Portfolio
-```
+The page is organised around the six-stage workflow drawn in
+[User Guide → Synthetic Market Data](../guide/synthetic_market.md#end-to-end-workflow):
 
 | Stage | Module | What it produces |
 |---|---|---|

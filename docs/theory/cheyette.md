@@ -377,6 +377,14 @@ calibration of the scheme), `Swaption`, `BermudanSwaption`, and — one factor �
 
 ## 9 · Calibration
 
+**Inputs and calibration** (the three kinds of model input are explained in
+[Stochastic Models § 2.0](stochastic-models.md#20-where-a-models-inputs-come-from)):
+
+| Input | Kind | Comes from |
+|---|---|---|
+| initial forward curve | market curve, fitted exactly by construction | the curve bound by `price()` ([curve bootstrap](../guide/curves.md#5-multi-curve-bootstrap)); single-curve only |
+| $\kappa$, $\sigma$ or $\sigma(t)$, skew $\beta$ (2F: + volatility ratio, $\rho$) | calibrated | `calibrate_cheyette` / `calibrate_cheyette_2f` through the PDE (below; [register](../applications/calibration-register.md#cheyette-1f-2f)); per trade via `swaption_basket_node` ([register](../applications/calibration-register.md#per-trade-short-rate-basket)) |
+
 Cheyette is calibrated *through the PDE* rather than an approximate-analytic
 swaption formula, because the PDE covers the full instrument set — caps,
 European and Bermudan swaptions, callables — on one consistent engine. Model

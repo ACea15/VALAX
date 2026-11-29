@@ -3,7 +3,10 @@
 VALAX provides two recombining-lattice pricing engines: a Cox-Ross-Rubinstein
 (CRR) binomial tree for equity vanillas, and a Hull-White trinomial tree for
 short-rate bonds with embedded optionality and for European / Bermudan
-swaptions, with constant or piecewise-constant volatility \(\sigma(t)\).
+swaptions, with constant or piecewise-constant volatility \(\sigma(t)\). The
+derivation of the CRR parameters, the tree's convergence and its equivalence to
+an explicit finite-difference scheme are in
+[theory § 5.4](../theory/pricing-methods.md#54-lattice-binomial-trees).
 
 ## Recipe details
 

@@ -8,21 +8,48 @@ is [From Quotes to Risk](../guide/calibration-to-risk.md).
 
 ## 1. Three maps
 
-Every risk number in VALAX is built from three maps:
+Every risk number in VALAX is built from three maps. Solid arrows are the
+forward (valuation) pass. Dotted arrows are the two reverse paths that carry a
+book's sensitivity back to the quotes it was calibrated from
+([D1](#3-decisions)).
 
-```text
- quotes q, fixed inputs p
-        │  calibrate_market(chain, q, p)          ── shared, once per snapshot
-        ▼
- MarketState  ──────────────┐
-        │  calibrate_model(node, q, market, p)    ── per basket / underlying
-        ▼                   │
- model ─────────────────────┤
-                            ▼
-              price(instrument, model, market)     ── per trade
-                            │
-                            ▼  Σ quantity × price   ── per book (linear)
-                         book value
+```mermaid
+flowchart TB
+    Q[/"quotes q · fixed inputs p<br/>QuoteSet"/]
+
+    subgraph CAL["1 · Calibration"]
+        direction TB
+        CM["calibrate_market(chain, q, p)<br/><i>shared, once per snapshot</i>"]
+        MS[("MarketState")]
+        CMOD["calibrate_model(node, q, market, p)<br/><i>per basket / underlying</i>"]
+        MOD(["model"])
+        CM --> MS --> CMOD --> MOD
+    end
+
+    subgraph PRC["2 · Pricing"]
+        P["price(instrument, model, market)<br/><i>per trade</i>"]
+    end
+
+    subgraph AGG["3 · Aggregation"]
+        B["book value = Σ quantity × price"]
+    end
+
+    Q --> CM
+    Q --> CMOD
+    MS --> P
+    MOD --> P
+    P --> B
+
+    subgraph RISK["Reverse: risk in quote space"]
+        ADJ["<b>chain_adjoint</b> · adjoint path<br/>model levels, then market levels in reverse,<br/>one implicit-function step each"]
+        AUTO["<b>quote_risk_autodiff</b> · autodiff path<br/>differentiates through the solves"]
+        QR[/"quote risk (q̄, p̄)<br/>same keys as q, p"/]
+        ADJ -.-> QR
+        AUTO -.-> QR
+    end
+
+    B -. "summed market + model cotangent" .-> ADJ
+    B -.-> AUTO
 ```
 
 1. **Calibration** — quotes and fixed inputs → calibrated objects, through a
@@ -30,7 +57,10 @@ Every risk number in VALAX is built from three maps:
 2. **Pricing** — ``price(instrument, model, market)``; AAD (reverse-mode autodiff) gives the
    market and model cotangents.
 3. **Aggregation** — linear, so it commutes with differentiation: a book's
-   cotangent is the sum of its trades'.
+   cotangent is the sum of its trades'. Today the sum runs over homogeneous
+   instrument groups (`valax.risk.state_var`). A position layer that
+   aggregates across heterogeneous groups is planned
+   ([roadmap § 4.4](../roadmap.md#44-frtb-and-desk-risk-programme), W1a).
 
 The consequences are the design:
 

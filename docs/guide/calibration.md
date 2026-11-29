@@ -24,24 +24,49 @@ This page covers the **end-to-end calibration workflow**: which liquid market in
 
 ## 1. End-to-End Workflow at a Glance
 
-Every VALAX calibration follows the same three-stage pipeline:
+Every VALAX calibration follows the same pipeline: quotes → calibration →
+calibrated artefact → pricing. The calibrations are also **chained**. Curves
+come first because every later fit reads its forwards and discount factors
+from them. Smiles and surfaces come next. Model parameters come last, fitted
+either directly to quotes or to a basket read off a calibrated surface.
 
-```
-   ┌──────────────────────────┐    ┌──────────────────────────┐    ┌──────────────────────────┐
-   │   Market quotes          │    │   Calibration            │    │   Calibrated artefact    │
-   │   (liquid hedges)        │──▶ │   (least-squares /       │──▶ │   (curve, surface,       │
-   │                          │    │    Newton / LM / BFGS)   │    │    model parameters)     │
-   └──────────────────────────┘    └──────────────────────────┘    └──────────────────────────┘
-                                                                              │
-                                                                              ▼
-                                                                  ┌──────────────────────────┐
-                                                                  │   Pricing of exotics /   │
-                                                                  │   structured products    │
-                                                                  │   (consistent w/ hedges) │
-                                                                  └──────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph IN["Market quotes"]
+        QC["deposits · FRAs · futures<br/>OIS / IBOR / basis swaps<br/>XCCY · inflation swaps<br/>CDS spreads"]
+        QV["vanilla option<br/>vols / premiums<br/>swaptions · caps"]
+    end
+
+    subgraph CAL["Calibration chain"]
+        CC["<b>curves</b><br/>root solve (Newton)<br/>or explicit map"]
+        CV["<b>smiles & surfaces</b><br/>least squares (LM)"]
+        CP["<b>model parameters</b><br/>least squares (LM)<br/>or basket fit (BFGS)"]
+    end
+
+    subgraph OUT["Calibrated artefacts"]
+        AC["CurveGraph<br/>InflationCurve<br/>SurvivalCurve"]
+        AV["SABR / SVI / grid surfaces<br/>swaption cube<br/>optionlet surface"]
+        AP["Heston · Hull–White<br/>G2++ · Cheyette"]
+    end
+
+    X["<b>Exotics / structured</b><br/>price(instrument,<br/>model, market)"]
+    H[/"<b>quote-space risk</b><br/>hedge ratios in the<br/>liquid instruments"/]
+
+    QC --> CC --> AC
+    QV --> CV --> AV
+    QV --> CP --> AP
+    CC -- "forwards,<br/>discounting" --> CV
+    CC --> CP
+    CV -- "basket vols" --> CP
+    AC --> X
+    AV --> X
+    AP --> X
+    X -. "chain_adjoint" .-> H
 ```
 
-The market instruments on the left are the **liquid hedging universe** — the things a trading desk can actually trade in size with tight bid-offers. The exotics on the right are the **illiquid book** — bespoke structures whose risk is decomposed into the calibrated artefacts and ultimately hedged with the liquid set on the left.
+The market instruments at the top are the **liquid hedging universe** — the things a trading desk can actually trade in size with tight bid-offers. The exotics at the bottom are the **illiquid book** — bespoke structures whose risk is decomposed into the calibrated artefacts and ultimately hedged with the liquid set at the top. The dotted arrow closes that loop: [quote-space risk](calibration-to-risk.md) expresses an exotic's sensitivity directly in the quotes of the hedging instruments.
+
+Every solve goes through one `SolverSettings` / `CalibrationResult` contract. The solvers shown are the defaults for each problem kind (`EXACT_SETTINGS`, `FIT_SETTINGS`, `BASKET_SETTINGS`), and any of them can be overridden through `settings=`.
 
 ### Calibration matrix
 
@@ -369,6 +394,102 @@ level, so its adjoint reports their sensitivities alongside the quote ones.
 **Output.** A calibrated `HestonModel` pytree — five parameters that jointly fit the smile and term structure.
 
 **What you can price with it.** Anything whose payoff depends on the realised path of variance: forward-starting options, cliquets, variance and volatility swaps (analytic Heston VS strike), VIX-style payoffs, and any structured equity note whose risk is sensitive to vol-of-vol or the spot-vol correlation $\rho$.
+
+### Seeing it: recovering a known Heston model
+
+A calibration test you can watch. Call prices are generated from a known
+("true") Heston model by COS at four expiries and nine strikes, perturbed by
+0.2% relative noise, and fitted back with `calibrate_heston`. The smiles are
+shown as implied vols, the market's units, although the fit itself is to
+prices. The table compares the fitted parameters with the truth. Two lessons:
+
+- **Noise-free, the fit is exact.** The self-check recalibrates to the clean
+  prices and recovers every parameter to $10^{-6}$: the calibrator, the pricer
+  and the level are consistent.
+- **With noise, $\kappa$ moves most.** The smiles are fitted to within the
+  noise, yet the mean-reversion speed is the worst-determined parameter: it
+  trades off against $v_0$, $\theta$ and $\xi$ along a flat valley. This is why
+  desks often hold $\kappa$ fixed (`fixed_params={"kappa": ...}`).
+
+```python exec="on" html="on" source="tabbed-right" title="heston_calibration_plot.py"
+import numpy as np
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from _figures import COLORS, cached, render
+
+FIELDS = ("v0", "kappa", "theta", "xi", "rho")
+
+
+@cached
+def heston_fit():
+    import jax
+    import jax.numpy as jnp
+
+    from valax.calibration import calibrate_heston
+    from valax.instruments.options import EuropeanOption
+    from valax.models import HestonModel
+    from valax.pricing.analytic.black_scholes import black_scholes_implied_vol
+    from valax.pricing.analytic.heston import heston_cos_price
+
+    S, r, q = jnp.array(100.0), jnp.array(0.02), jnp.array(0.0)
+
+    def pricer(model, K, S, r, q, T):  # the injected pricing_fn: COS
+        return heston_cos_price(EuropeanOption(strike=K, expiry=T, is_call=True), S, r, q, model)
+
+    def implied_vol(price, K, T):
+        return black_scholes_implied_vol(EuropeanOption(strike=K, expiry=T, is_call=True), S, r, q, price)
+
+    true = HestonModel(v0=jnp.array(0.05), kappa=jnp.array(2.0), theta=jnp.array(0.06),
+                       xi=jnp.array(0.6), rho=jnp.array(-0.7))
+    expiries = jnp.array([0.25, 0.5, 1.0, 2.0])
+    K = jnp.tile(jnp.linspace(75.0, 125.0, 9), 4)        # 9 strikes per expiry
+    T = jnp.repeat(expiries, 9)
+    clean = jax.vmap(lambda k, t: pricer(true, k, S, r, q, t))(K, T)
+    noisy = clean * (1 + 0.002 * jax.random.normal(jax.random.PRNGKey(0), clean.shape))
+
+    fitted = calibrate_heston(K, noisy, S, r, q, T, pricer).check().value
+    exact = calibrate_heston(K, clean, S, r, q, T, pricer).check().value
+
+    K_dense = jnp.linspace(72.0, 128.0, 57)
+    smile = lambda m, t: jax.vmap(lambda k: implied_vol(pricer(m, k, S, r, q, t), k, t))(K_dense)
+    return dict(
+        K=K, T=T, expiries=expiries, K_dense=K_dense,
+        quote_iv=jax.vmap(implied_vol)(noisy, K, T),
+        fit_iv=jnp.stack([smile(fitted, t) for t in expiries]),
+        true_iv=jnp.stack([smile(true, t) for t in expiries]),
+        params={f: (float(getattr(true, f)), float(getattr(fitted, f)), float(getattr(exact, f)))
+                for f in FIELDS},
+    )
+
+
+d = heston_fit()
+# Self-check: clean prices recover the true model.
+for f, (true_v, _, exact_v) in d["params"].items():
+    assert abs(exact_v - true_v) < 1e-6, (f, true_v, exact_v)
+
+fig = make_subplots(rows=2, cols=1, row_heights=[0.8, 0.2], vertical_spacing=0.12,
+                    specs=[[{"type": "xy"}], [{"type": "table"}]])
+for i, t in enumerate(d["expiries"]):
+    c, sel = COLORS[i], d["T"] == t
+    fig.add_scatter(x=d["K"][sel], y=100 * d["quote_iv"][sel], mode="markers",
+                    marker=dict(color=c, size=8), name=f"{t:g}Y quotes", legendgroup=str(i),
+                    row=1, col=1)
+    fig.add_scatter(x=d["K_dense"], y=100 * d["fit_iv"][i], line=dict(color=c, width=2),
+                    name=f"{t:g}Y fitted", legendgroup=str(i), row=1, col=1)
+    fig.add_scatter(x=d["K_dense"], y=100 * d["true_iv"][i],
+                    line=dict(color=c, width=1, dash="dash"), opacity=0.6,
+                    name="true", showlegend=(i == 0), legendgroup="true", row=1, col=1)
+p = d["params"]
+fig.add_trace(go.Table(
+    header=dict(values=["", *FIELDS], fill_color="rgba(255,255,255,0.08)", align="center"),
+    cells=dict(values=[["true", "fitted (noisy)", "fitted (clean)"],
+                       *[[f"{v:.4f}" for v in p[f]] for f in FIELDS]],
+               fill_color="rgba(0,0,0,0)", align="center"),
+), row=2, col=1)
+fig.update_xaxes(title_text="strike (spot = 100)", row=1, col=1)
+fig.update_yaxes(title_text="implied vol (%)", row=1, col=1)
+print(render(fig, height=580))
+```
 
 ## 5. Calibrated Outputs as Pricing Inputs
 

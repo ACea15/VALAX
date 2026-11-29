@@ -240,6 +240,15 @@ this sensitivity at all.
 
 ## 6 · Calibration
 
+**Inputs and calibration** (the three kinds of model input are explained in
+[Stochastic Models § 2.0](stochastic-models.md#20-where-a-models-inputs-come-from)):
+
+| Input | Kind | Comes from |
+|---|---|---|
+| $P^M(0,T)$, hence $\varphi(t)$ | market curve; $\varphi(t)$ fitted exactly by construction | the discount (and projection) curve bound by `price()` ([curve bootstrap](../guide/curves.md#5-multi-curve-bootstrap)) |
+| $a, b, \sigma, \eta, \rho$ (constant) | calibrated | `calibrate_g2pp` on a swaption surface (below; [register](../applications/calibration-register.md#g2)) |
+| $\sigma(t), \lambda(t)$ (piecewise-constant) | calibrated per trade | co-terminal swaptions read off the calibrated cube (`swaption_basket_node`; [register](../applications/calibration-register.md#per-trade-short-rate-basket)); buckets in §9 |
+
 G2++ has five free parameters, so it is fitted jointly to an ATM /
 co-terminal swaption surface with `calibrate_g2pp`, using the semi-analytic
 integral of §3 (implicitly differentiable — exact autodiff Jacobian). It

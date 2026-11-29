@@ -768,6 +768,83 @@ print(f"  PV_swap      = {float(pv_par_swap):+,.4f} USD   (≈ 0 by construction
    on the graph and delegate — as `ois_swap_price_from_graph` does
    above. Both layers are public API (see §8).
 
+#### Seeing it: two curves and the basis between them
+
+The figure is rebuilt from the code on its *Source* tab at every docs build. A
+synthetic market (`rates_snapshot`) quotes OIS swaps and 3M swaps at ten
+maturities, with 0.5 bp of noise. The joint build recovers both curves, and two
+things stand out:
+
+- **Forwards are step functions.** Log-linear interpolation of discount factors
+  makes the instantaneous forward constant between pillars, so a smooth-looking
+  zero curve hides a staircase of forwards. This is the price of the scheme's
+  locality: each forward depends only on its own pillar interval.
+- **The basis is a curve of its own.** The 3M forward sits above the OIS forward
+  by a term structure of spreads (bottom panel), which is why one curve cannot
+  both discount and project.
+
+```python exec="on" html="on" source="tabbed-right" title="dual_curve_plot.py"
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, cached, render
+
+
+@cached
+def dual_curve():
+    import jax
+    import jax.numpy as jnp
+
+    import valax
+    from valax.calibration import calibrate_market
+    from valax.curves import forward_rate, zero_rate
+    from valax.market import RatesWorldSpec, SeedRegistry, default_config, rates_snapshot
+
+    registry = SeedRegistry(master_seed=7, library_version=valax.__version__)
+    spec = RatesWorldSpec(pillar_years=(1, 2, 3, 4, 5, 7, 10, 15, 20, 30))
+    snap, world = rates_snapshot(registry, default_config(), spec, bp_noise=0.5)
+    market = calibrate_market(snap.chain, snap.quotes, snap.fixed, strict=True).market
+
+    ref = int(world.reference_date)
+    dates = ref + 7 * jnp.arange(1, 52 * 30)          # weekly grid to 30Y
+    years = (dates - ref) / 365.0
+    out = dict(years=years)
+    for name, cid in (("ois", "USD.SOFR.OIS"), ("fwd3m", "USD.TERM.3M")):
+        curve, truth = market.curve(cid), world.truth[cid]
+        out[f"{name}_zero"] = jax.vmap(lambda d: zero_rate(curve, d))(dates)
+        out[f"{name}_zero_true"] = jax.vmap(lambda d: zero_rate(truth, d))(dates)
+        # one-week forward: the instantaneous forward of a log-linear curve
+        out[f"{name}_fwd"] = jax.vmap(lambda d: forward_rate(curve, d, d + 7))(dates)
+    return out
+
+
+d = dual_curve()
+# Self-check: 0.5 bp quote noise must not move the zero curves by more than a few bp.
+for name in ("ois", "fwd3m"):
+    err_bp = 1e4 * abs(d[f"{name}_zero"] - d[f"{name}_zero_true"]).max()
+    assert err_bp < 3.0, (name, err_bp)
+
+y = d["years"]
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3],
+                    vertical_spacing=0.06)
+for name, label, color in (("ois", "OIS", BLUE), ("fwd3m", "3M", ACCENT)):
+    fig.add_scatter(x=y, y=100 * d[f"{name}_zero"], name=f"{label} zero",
+                    line=dict(color=color, width=2.5), row=1, col=1)
+    fig.add_scatter(x=y, y=100 * d[f"{name}_fwd"], name=f"{label} forward",
+                    line=dict(color=color, width=1.2, dash="dot"),
+                    line_shape="hv", row=1, col=1)
+    fig.add_scatter(x=y, y=100 * d[f"{name}_zero_true"], name=f"{label} true zero",
+                    line=dict(color="white", width=1, dash="dash"), opacity=0.5,
+                    showlegend=(name == "ois"), legendgroup="truth", row=1, col=1)
+fig.add_scatter(x=y, y=1e4 * (d["fwd3m_fwd"] - d["ois_fwd"]), name="3M − OIS forward",
+                fill="tozeroy", line=dict(color=ACCENT, width=1), line_shape="hv",
+                row=2, col=1)
+fig.update_yaxes(title_text="rate (%)", row=1, col=1)
+fig.update_yaxes(title_text="basis (bp)", row=2, col=1)
+fig.update_xaxes(title_text="maturity (years)", row=2, col=1)
+fig.update_layout(hovermode="x unified", legend=dict(orientation="h", y=1.08))
+print(render(fig, height=560))
+```
+
 ### 5.3 What a sequential build cannot do
 
 A sequential pipeline builds **one forward curve at a time**, after the OIS
@@ -842,6 +919,86 @@ J = quote_jacobian(
 This is the matrix a rates desk uses to hedge curve risk with liquid
 instruments. Cheap via autodiff, prohibitively expensive via finite
 differences.
+
+#### Seeing it: which quote moves which pillar
+
+The Jacobian of the two-curve build above, as zero-rate change per unit quote
+change. It is taken by `jax.jacrev` straight through `calibrate_market` (the
+autodiff route of [Gradients § 6](../theory/gradients.md#6-two-routes-one-answer)),
+at the market's own quotes. Three structures are visible:
+
+- **The diagonal grows with maturity.** Each zero rate follows the quote at its
+  own maturity, with a sensitivity of about one at the short end rising to
+  about 1.6 at 30 years (the colour scale is clipped at the largest
+  off-diagonal term; hover for values). A par rate is a coupon-weighted average
+  of the zero curve, so moving it by 1 bp while the earlier pillars stay put
+  takes more than 1 bp at the last pillar.
+- **Shorter quotes enter with negative weights.** Raising an earlier quote
+  lifts the earlier zero rates; to keep a longer swap's par rate unchanged, its
+  own pillar must fall. These offsets are a few tenths at the long end.
+- **Block lower-triangular.** The OIS zero rates do not depend on the 3M quotes
+  at all (top-right block is exactly zero): OIS swaps reprice off the OIS curve
+  alone. The 3M curve picks up terms from the OIS quotes (bottom-left block),
+  because a 3M swap is discounted on OIS: the *indirect* discount delta.
+
+The first two effects come from discounting the coupons, so they scale with the
+rate level. Rerun at near-zero or negative rates (`master_seed=11`), the
+Jacobian is close to the identity.
+
+```python exec="on" html="on" source="tabbed-right" title="quote_jacobian_plot.py"
+import numpy as np
+import plotly.graph_objects as go
+from _figures import cached, render
+
+
+@cached
+def jacobian():
+    import jax
+    import jax.numpy as jnp
+
+    import valax
+    from valax.calibration import calibrate_market
+    from valax.curves import zero_rate
+    from valax.market import QuoteSet, RatesWorldSpec, SeedRegistry, default_config, rates_snapshot
+
+    registry = SeedRegistry(master_seed=7, library_version=valax.__version__)
+    spec = RatesWorldSpec(pillar_years=(1, 2, 3, 4, 5, 7, 10, 15, 20, 30))
+    snap, world = rates_snapshot(registry, default_config(), spec, bp_noise=0.5)
+    keys = snap.parts["curves"].keys
+    ref = int(world.reference_date)
+    pillars = jnp.array([ref + round(365.25 * p) for p in spec.pillar_years])
+
+    def pillar_zeros(q):  # quotes -> calibrated curves -> zero rates at the pillars
+        market = calibrate_market(snap.chain, QuoteSet.from_vector(keys, q), snap.fixed).market
+        return jnp.concatenate([
+            jax.vmap(lambda t: zero_rate(market.curve(cid), t))(pillars)
+            for cid in ("USD.SOFR.OIS", "USD.TERM.3M")
+        ])
+
+    J = jax.jacrev(pillar_zeros)(snap.quotes.vector(keys))
+    return dict(J=J, keys=list(keys), pillars=list(spec.pillar_years))
+
+
+d = jacobian()
+J, n = d["J"], len(d["pillars"])
+off_diag = J - np.diag(np.diag(J))
+# Self-checks: OIS pillars are blind to 3M quotes; each pillar follows its own
+# quote with a sensitivity that grows with maturity; shorter quotes offset it.
+assert np.abs(J[:n, n:]).max() < 1e-12
+assert np.all(np.diag(J) > 0.9) and np.diag(J)[n - 1] > np.diag(J)[0]
+assert off_diag[:n, :n].min() < -0.1
+
+lim = float(np.abs(off_diag).max())
+rows = [f"OIS {p}Y" for p in d["pillars"]] + [f"3M {p}Y" for p in d["pillars"]]
+fig = go.Figure(go.Heatmap(
+    z=J, x=d["keys"], y=rows, colorscale="RdBu", zmid=0, zmin=-lim, zmax=lim,
+    colorbar=dict(title=f"∂zero/∂quote<br>(clipped ±{lim:.2f})"),
+    hovertemplate="pillar %{y}<br>quote %{x}<br>%{z:.4f}<extra></extra>",
+))
+fig.update_yaxes(autorange="reversed", title_text="zero rate at pillar")
+fig.update_xaxes(title_text="input quote", tickangle=-45)
+print(render(fig, height=600))
+```
 
 ## 6. Autodiff: key-rate durations on the bootstrapped curve
 

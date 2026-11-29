@@ -101,28 +101,72 @@ valax/
 
 ## Data Flow
 
-```
-quotes q, fixed inputs p (QuoteSet)
-      │  calibrate_market(chain, q, p)         curves → spots → vol objects
-      ▼
-MarketState ─────────────┐
-      │  calibrate_model(node, q, market, p)   per basket / underlying
-      ▼                  │
-model ───────────────────┤
-Instrument (pytree) ─────┤
-                         ▼
-          price(instrument, model, market)  ─→  PricingResult
-                         │
-                   eqx.filter_grad  ─→  market / model cotangents
-                         │
-                   chain_adjoint    ─→  quote risk q̄, fixed-input risk p̄
-                   (or quote_risk_autodiff, reconciled)
+End to end, quotes are calibrated into a `MarketState` (and per-trade models),
+trades are priced against it, and the sensitivities flow back to the quotes.
+That flow, quotes → calibration → pricing → quote risk, is drawn once, on
+[Calibration, Pricing & Risk § 1](calibration-pricing-risk.md#1-three-maps).
+
+This page zooms into the middle step: what one `price()` call does, and which
+package does each part.
+
+```mermaid
+flowchart TB
+    subgraph IN["Inputs · eqx.Module pytrees"]
+        I["<b>Instrument</b><br/>valax.instruments<br/>contract data + static selectors"]
+        M["<b>Model</b><br/>valax.models<br/>parameters, or None"]
+        MS[("<b>MarketState</b><br/>valax.core<br/>built by valax.calibration")]
+    end
+
+    subgraph PRICE["price() · valax.core"]
+        P1["<b>1 · method</b><br/>'auto' → policy table"]
+        P2["<b>2 · resolve</b><br/>selectors → ResolvedMarket"]
+        P3["<b>3 · bind_model</b><br/>fill None params from the market"]
+        P4["<b>4 · dispatch</b><br/>registry: (instrument, model, method)<br/>or the MC / PDE recipe bridge"]
+        P1 --> P2 --> P3 --> P4
+    end
+
+    subgraph KER["Kernels · valax.pricing"]
+        KA["analytic"]
+        KM["mc"]
+        KP["pde"]
+        KL["lattice"]
+    end
+
+    U(["user code"])
+    R["<b>PricingResult</b><br/>price · method · stderr · config"]
+    G["<b>valax.greeks · valax.risk</b><br/>autodiff through the whole path"]
+
+    I --> P1
+    M --> P1
+    MS --> P1
+    P4 --> KA & KM & KP & KL
+    KA & KM & KP & KL --> R
+    R --> G
+    U -. "direct kernel call<br/>(public API too)" .-> KER
 ```
 
-`jax.jit`, `jax.vmap` and `jax.grad` apply at every stage: the calibration is
-traceable, so a scenario batch of quote sets recalibrates and reprices in one
-compiled program, and a book's cotangents add before a single sweep. A
-constant-parameter Black-Scholes market is the degenerate case of the same
-flow (`MarketState.flat`, or a chain with one explicit level). The full design
-— contracts, decisions and how to extend the framework — is on
+1. **Method.** `method="auto"` reads the policy table (`valax.core.policy`),
+   which gives every reachable (instrument, model) pair an explicit default
+   method and config. Nothing is chosen by registration order.
+2. **Resolve.** The instrument's static selectors (discount curve, projection
+   curve, underlying) and the model's market references are bound to concrete
+   objects in the `MarketState`. Ids are static strings, so this happens at
+   trace time and adds nothing to the gradient path.
+3. **Bind.** Model parameters left as `None` are filled from the resolved
+   market, so no kernel needs to know where its inputs came from.
+4. **Dispatch.** The registered adapter (`@register_pricer`) for
+   (instrument, model, method) calls a kernel and wraps its price in a
+   `PricingResult`. Pairs without an adapter go through the MC / PDE recipe
+   bridge.
+
+The kernels are public API in their own right, not internals of `price()`.
+Users call them directly to compose pricing in ways the front door cannot
+express (the dotted arrow).
+
+`jax.jit`, `jax.vmap` and `jax.grad` apply to the whole path: `price()` is
+traceable end to end, so `valax.greeks.market_risk` gets every sensitivity of
+a trade in one reverse pass, and a scenario batch of markets reprices in one
+compiled program. A constant-parameter Black-Scholes market is the degenerate
+case of the same flow (`MarketState.flat`). The full design — contracts,
+decisions and how to extend the framework — is on
 [Calibration, Pricing & Risk](calibration-pricing-risk.md).

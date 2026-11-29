@@ -184,7 +184,9 @@ independent paths: the explicit adjoint sweep, which walks the chain's levels
 backwards with one transposed solve each and is linear in its seed (so a book
 is swept once with its summed cotangent), and autodiff through the solves.
 `reconcile_quote_risk` compares them. Walkthrough:
-[From Quotes to Risk](../guide/calibration-to-risk.md); maths:
+[From Quotes to Risk](../guide/calibration-to-risk.md); maths: the general
+sweep in [Gradients § 5](../theory/gradients.md#5-a-chain-of-solves-the-adjoint-sweep),
+specified for calibration in
 [Calibration Chains § I.4](../theory/calibration-chains.md#i4-the-adjoint-sweep).
 
 ::: valax.greeks.quote_risk.QuoteRisk

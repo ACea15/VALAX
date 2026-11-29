@@ -1,13 +1,17 @@
 # Calibration Chains: from Quotes to Risk
 
 This page is the mathematical reference for VALAX's **calibration → pricing →
-risk** pipeline. Part I states the general framework that every asset class
-shares: one calibration level, its implicit-function-theorem derivative, the
-chain of levels, the adjoint sweep that turns a price gradient into quote risk,
-and the degenerate chains (constant-parameter Black-Scholes, single curve).
-Part II maps each piece to the VALAX symbol that implements it. Part III lays
-the full chains for rates, equities and FX side by side, with worked examples.
+risk** pipeline. It is the specification, for calibration levels, of the
+general gradient theory on [Gradients: How Sensitivities Flow](gradients.md)
+(the implicit function theorem, the adjoint sweep through a chain of solves,
+the two independent routes). Part I states what is specific to calibration:
+the kinds of level, how the chain is ordered, how each level hands risk back
+up the chain, and the degenerate chains (constant-parameter Black-Scholes,
+single curve). Part II maps each piece to the VALAX symbol that implements it.
+Part III lays the full chains for rates, equities and FX side by side, with
+worked examples.
 
+- **Theory it specialises**: [Gradients: How Sensitivities Flow](gradients.md).
 - **How-to** (runnable, three market tiers): [From Quotes to Risk](../guide/calibration-to-risk.md).
 - **Design** (contracts, extension recipe, scaling): [Calibration, Pricing & Risk Architecture](../architecture/calibration-pricing-risk.md).
 - **Conformance** (requirement-by-requirement status): [Multi-Curve / AAD Audit Conformance](../architecture/aad-audit-conformance.md).
@@ -37,25 +41,14 @@ the quote, $\partial R/\partial q = -I$; in general it is not (a swap residual
 in PV units has $\partial R/\partial q = $ annuity), so VALAX always
 differentiates $\partial R/\partial q$ rather than assuming it.
 
-**Least-squares levels** (SABR / SVI smiles, Heston, model baskets) minimise
-
-$$
-\Phi(\theta) = \tfrac12\, r(\theta, q)^{\top} W\, r(\theta, q)
-$$
-
-and enter the chain through their first-order condition, which *is* square:
-
-$$
-R(\theta, q) := \nabla_\theta \Phi = J^{\top} W\, r = 0, \qquad
-\frac{\partial R}{\partial \theta} = J^{\top} W J + \sum_k (W r)_k\, \nabla^2_{\theta} r_k,
-\qquad J = \frac{\partial r}{\partial \theta}.
-$$
-
-VALAX keeps the **full** Hessian, not the Gauss-Newton term $J^\top W J$: the
-two coincide only on a perfect fit, and the full form keeps the adjoint correct
-when the fit is not tight. Stationarity is invariant under a smooth
-reparametrisation at an interior optimum, so the solver's unconstrained
-coordinates may be used directly.
+**Least-squares levels** (SABR / SVI smiles, Heston, model baskets) minimise a
+weighted sum of squared residuals $\tfrac12\, r(\theta, q)^{\top} W\, r(\theta, q)$
+and enter the chain through its first-order condition $R = J^\top W r = 0$,
+differentiated with the full Hessian
+([Gradients § 3.3](gradients.md#33-least-squares-and-constrained-fits)). The
+weights $W$, the residual units (price or vol, absolute or relative) and the
+reparametrisation of each fit are recorded in the
+[calibration register](../applications/calibration-register.md).
 
 **Constrained fits** (arbitrage-free SVI) use the KKT system on the active set
 (§3.3 below); the theorem applies while the active set is unchanged.
@@ -71,16 +64,12 @@ block-diagonal Jacobian; see §I.9.
 
 ### I.2 The implicit function theorem
 
-At a converged solution $\theta^*$ with $\partial R/\partial\theta$
-invertible,
-
-$$
-\frac{d\theta}{dq} = -\left(\frac{\partial R}{\partial \theta}\right)^{-1}
-\frac{\partial R}{\partial q},
-$$
-
-and for any scalar $V$ depending on $\theta$ with cotangent
-$\bar\theta = \partial V/\partial\theta$,
+Each level is differentiated by the implicit function theorem
+([Gradients § 3](gradients.md#3-through-a-solve-the-implicit-function-theorem)),
+with the level's inputs split into its three blocks
+$x = (q, \mathcal{M}_{<\ell}, p)$. With
+$\bar\theta = \partial V/\partial\theta$, one transposed solve and one
+vector-Jacobian product give
 
 $$
 \left(\frac{\partial R}{\partial \theta}\right)^{\!\top}\lambda = \bar\theta,
@@ -89,16 +78,16 @@ $$
 \quad
 \overline{\mathcal{M}}_{<\ell} \mathrel{+}= -\left(\frac{\partial R}{\partial \mathcal{M}_{<\ell}}\right)^{\!\top}\lambda,
 \quad
-\bar p = -\left(\frac{\partial R}{\partial p}\right)^{\!\top}\lambda .
+\bar p = -\left(\frac{\partial R}{\partial p}\right)^{\!\top}\lambda :
 $$
 
-The optimiser is never differentiated, $d\theta/dq$ is never formed, and the
-three right-hand contractions are **one** vector-Jacobian product of $R$ with
-respect to the triple $(q, \mathcal{M}_{<\ell}, p)$. The theorem needs a
-solution: on a non-converged level every sensitivity downstream is meaningless,
-which is why each level reports its residual and convergence flag, and its
-condition number $\kappa(\partial R/\partial\theta)$ (roughly
-$\log_{10}\kappa$ of 16 significant digits are lost in the transposed solve).
+quote risk, a contribution handed up to the levels before it, and fixed-input
+risk. The theorem's preconditions
+([Gradients § 3.4](gradients.md#34-preconditions-and-what-happens-without-them))
+become the per-level diagnostics: every level reports its residual, a
+traceable convergence flag and the condition number
+$\kappa(\partial R/\partial\theta)$, and a non-converged level makes every
+sensitivity downstream of it meaningless.
 
 ### I.3 The chain and the price
 
@@ -119,49 +108,49 @@ part of the market.
 
 ### I.4 The adjoint sweep
 
-One reverse sweep through the pricer gives the cotangents of the market and of
-the model, $\overline{\mathcal{M}}$ and $\bar M$. The levels are then visited in
-reverse order. For each level $\ell$:
+The chain is differentiated by the adjoint sweep through a chain of solves
+([Gradients § 5](gradients.md#5-a-chain-of-solves-the-adjoint-sweep), which
+draws it for exactly this curve → vol → model chain). Three things are
+specific to calibration:
 
-1. **Pull back** the running cotangent on its calibrated object to its unknowns
-   and inputs through the assemble map:
-   $\bar\theta_\ell = (\partial A_\ell/\partial\theta_\ell)^\top \bar X_\ell$, plus
-   any direct input contribution $(\partial A_\ell/\partial(q,\mathcal{M},p))^\top \bar X_\ell$.
-2. **Solve** $(\partial R_\ell/\partial\theta_\ell)^\top\lambda_\ell = \bar\theta_\ell$
-   (skipped for an explicit level).
-3. **Split** $-(\partial R_\ell/\partial(q,\mathcal{M}_{<\ell},p))^\top\lambda_\ell$
-   into quote risk $\bar q_\ell$, an upstream contribution added to
-   $\overline{\mathcal{M}}$, and fixed-input risk $\bar p_\ell$.
+- **The seed is two cotangents.** One reverse pass through the pricer gives the
+  cotangent of the market, $\overline{\mathcal{M}}$, and of the model, $\bar M$
+  (the model is a separate input, §I.3).
+- **Each level first pulls back through its assemble map.** The running
+  cotangent lives on the calibrated object $X_\ell$, not on the unknowns, so
+  before the solve:
+  $\bar\theta_\ell = (\partial A_\ell/\partial\theta_\ell)^\top \bar X_\ell$, plus
+  any direct input contribution $(\partial A_\ell/\partial(q,\mathcal{M},p))^\top \bar X_\ell$
+  (a surface that stores its forwards reads the curves directly). Then the
+  §I.2 step: solve for $\lambda_\ell$ (skipped for an explicit level) and split
+  into $\bar q_\ell$, the upstream hand-back and $\bar p_\ell$.
+- **Order: model levels first, then market levels from last to first.** The
+  hand-back to $\overline{\mathcal{M}}$ is how a vol level fitted on curve
+  forwards passes curve risk to the curve quotes, and how a model calibrated on
+  the surface passes vega to the vol quotes.
 
-Model levels go first, then market levels from last to first. The upstream
-contributions are how a vol level fitted on curve forwards hands curve risk back
-to the curve quotes, and how a model calibrated on the surface hands vega back
-to the vol quotes. The output is $(\bar q, \bar p)$: risk in the instruments the
-desk actually trades, plus the sensitivities to every held-fixed choice.
+The output is $(\bar q, \bar p)$: risk in the instruments the desk actually
+trades, plus the sensitivities to every held-fixed choice.
 
 ### I.5 Two independent derivatives
 
-The same $(\bar q, \bar p)$ can be obtained without inspecting any level:
-differentiate $q \mapsto \mathrm{price}(\mathrm{calibrate}(q, p))$ by
-AAD end to end (the autodiff path, `quote_risk_autodiff`), letting each solver's built-in implicit adjoint handle the
-solves. VALAX exposes **both** and a reconciliation between them. They fail in
-different ways — the explicit sweep on a singular or ill-conditioned
-$\partial R/\partial\theta$, the autodiff route on a calibrator that is not
-traceable — and agree to solver tolerance otherwise, which makes each a
-validation of the other. Neither survives a non-converged calibration.
+The two routes of [Gradients § 6](gradients.md#6-two-routes-one-answer)
+are, for calibration, the explicit sweep of §I.4 (`chain_adjoint`,
+`quote_risk_adjoint`) and `jax.grad` of
+$q \mapsto \mathrm{price}(\mathrm{calibrate}(q, p))$ through `calibrate_market`
+(`quote_risk_autodiff`). `reconcile_quote_risk` compares them key by key over
+every quote and fixed input. Neither survives a non-converged calibration.
 
 ### I.6 Books: one sweep, not one per trade
 
-The sweep is linear in its seed. For a book $V_{\text{book}} = \sum_i n_i V_i$
-priced off one market,
-
-$$
-\overline{\mathcal{M}}_{\text{book}} = \sum_i n_i\, \overline{\mathcal{M}}_i ,
-$$
-
-so the market levels are swept **once** with the summed cotangent. Per-trade
-quote risk costs one transposed solve per trade against factorisations that can
-be cached per snapshot; model levels are swept per basket.
+By the linearity of the sweep
+([Gradients § 5.3](gradients.md#53-linearity-one-sweep-for-a-book)), the
+market levels of a book priced off one market are swept **once** with the
+summed cotangent
+$\overline{\mathcal{M}}_{\text{book}} = \sum_i n_i\, \overline{\mathcal{M}}_i$.
+Per-trade quote risk costs one transposed solve per trade against
+factorisations that can be cached per snapshot; model levels, which differ per
+basket, are swept per basket.
 
 ### I.7 Degenerate chains
 

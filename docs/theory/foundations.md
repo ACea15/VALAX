@@ -293,21 +293,15 @@ For deep OTM options, choosing $\tilde{\lambda}$ to center the simulation around
 
 #### Summary: the Girsanov hierarchy in VALAX
 
-```
-Physical measure P                 Risk-neutral measure Q
-   drift = μ                          drift = r - q
-   dW^P ~ N(0,dt)                     dW^Q ~ N(0,dt)
-       │                                  │
-       │  Girsanov: shift by λ=(μ-r)/σ    │
-       └──────────────────────────────────→┘
-                                           │
-                    ┌──────────────────────┬┘
-                    │                      │
-            T-forward measure Q^T    Spot LIBOR measure
-              drift = 0 (forwards     drift = Σ correction
-              are martingales)         (LMM no-arb drift)
-              Used by: Black-76,       Used by: LMM
-              SABR, caplets            (valax/models/lmm.py)
+```mermaid
+flowchart TD
+    P["<b>Physical measure ℙ</b><br/>drift = μ<br/>dW<sup>ℙ</sup> ~ N(0, dt)"]
+    Q["<b>Risk-neutral measure ℚ</b><br/>drift = r − q<br/>dW<sup>ℚ</sup> ~ N(0, dt)"]
+    QT["<b>T-forward measure ℚ<sup>T</sup></b><br/>drift = 0 (forwards are martingales)<br/><i>Used by: Black-76, SABR, caplets</i>"]
+    SL["<b>Spot LIBOR measure</b><br/>drift = Σ correction (LMM no-arb drift)<br/><i>Used by: LMM (valax/models/lmm.py)</i>"]
+    P -- "Girsanov: shift by λ = (μ − r)/σ" --> Q
+    Q -- "numéraire: money market → T-bond" --> QT
+    Q -- "numéraire: money market → rolling bond" --> SL
 ```
 
 Every arrow is a Girsanov drift shift. Every node uses the same Brownian noise — the same `jax.random` keys, the same `VirtualBrownianTree`. The **only** thing that changes is the coefficient in front of $dt$ in the SDE.

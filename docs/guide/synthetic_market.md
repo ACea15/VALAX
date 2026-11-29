@@ -12,12 +12,15 @@ reproducible inputs.
 
 ## End-to-end workflow
 
-The six stages drive each other in a single pipeline:
+The six stages drive each other in a single pipeline. Because the generator
+knows the truth, the pipeline also checks itself (dotted arrow): calibrating
+noise-free quotes must recover the ground truth to solver tolerance.
 
-```
-Stage 1  Ground truth     →  Stage 2  Observations  →  Stage 3  Calibration
-                                                            ↓
-Stage 6  Risk          ←  Stage 5  Pricing & Greeks  ←  Stage 4  Portfolio
+```mermaid
+flowchart LR
+    S1["<b>1 · Ground truth</b><br/>curves, smiles,<br/>model params"] --> S2["<b>2 · Observations</b><br/>quotes + noise"] --> S3["<b>3 · Calibration</b><br/>calibrate_market"]
+    S3 --> S4["<b>4 · Portfolio</b><br/>trades on<br/>the world"] --> S5["<b>5 · Pricing</b><br/><b>& Greeks</b><br/>price · market_risk"] --> S6["<b>6 · Risk</b><br/>scenarios,<br/>P&L, VaR"]
+    S3 -. "recovery check:<br/>noise-free quotes ⇒ truth" .-> S1
 ```
 
 | Stage | Module | Produces |

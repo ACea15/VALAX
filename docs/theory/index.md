@@ -43,7 +43,7 @@ own page under `theory/`.
   - [4.3 SVI Parameterization](volatility.md#43-svi-parameterization)
   - [4.4 Local Volatility (Dupire)](volatility.md#44-local-volatility-dupire)
   - [4.5 Stochastic-Local Volatility](volatility.md#45-stochastic-local-volatility)
-- [5. Pricing Methods](pricing-methods.md#5-pricing-methods)
+- [5. Underlying Numerical Engines](pricing-methods.md#5-underlying-numerical-engines)
   - [5.1 Analytical (Closed-Form)](pricing-methods.md#51-analytical-closed-form)
   - [5.2 PDE (Finite Differences)](pricing-methods.md#52-pde-finite-differences)
   - [5.3 Monte Carlo Simulation](pricing-methods.md#53-monte-carlo-simulation)
@@ -52,6 +52,8 @@ own page under `theory/`.
   - [6.1 Greeks as Derivatives](greeks.md#61-greeks-as-derivatives)
   - [6.2 Automatic Differentiation](greeks.md#62-automatic-differentiation)
   - [6.3 Pathwise Method for MC Greeks](greeks.md#63-pathwise-method-for-mc-greeks)
+- [Gradients: How Sensitivities Flow](gradients.md) — autodiff through explicit code, the implicit function theorem through a solve, unrolled time stepping, and the adjoint sweep through a chain of solves
+  - [Calibration Chains: from Quotes to Risk](calibration-chains.md) — the same theory specified for calibration levels, with chains by asset class
 - [7. Risk Measures](risk-measures.md#7-risk-measures)
   - [7.1 Value at Risk (VaR)](risk-measures.md#71-value-at-risk-var)
   - [7.2 Expected Shortfall (CVaR)](risk-measures.md#72-expected-shortfall-cvar)

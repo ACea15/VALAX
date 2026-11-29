@@ -12,7 +12,7 @@ This is also the audience the [Applications overview](index.md) ranks 🟢🟢 �
 
 So it also draws a hard line and stays on the honest side of it:
 
-> **VALAX is a candidate for the valuation and risk core of an intraday trading system. It is not the alpha, and it is not the execution stack.** Strategy signal generation, position sizing, order routing, and fill handling live in a *separate system* (typically a separate repository) that *consumes* VALAX prices, Greeks, and Jacobians. This page documents what the pricing core does well and where its boundary sits.
+> **VALAX is a candidate for the valuation and risk core of an intraday trading system. It is not the alpha, and it is not the execution stack.** Strategy signal generation, position sizing, order routing, and fill handling live in a *separate system* (typically a separate repository) that *queries* VALAX for prices, Greeks, and Jacobians, iterating on candidate trades before it acts. This page documents what the pricing core does well and where its boundary sits.
 
 If you keep that separation, the fit is genuinely good. If you blur it — "the engine says fair value is 1.02, market is 1.00, so buy" — you are one step from the classic ways a model-vs-market residual loses money. The [§ 7 honesty section](#7-the-honest-boundary-what-the-pricer-is-not) is not boilerplate; it is the most important part of the page.
 
@@ -22,25 +22,39 @@ If you keep that separation, the fit is genuinely good. If you blur it — "the 
 
 An in-house intraday trading platform is at least three subsystems with three different owners, three different tolerances for latency, and three different failure modes:
 
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│  market data feed  ──▶  curve / surface builders  ──▶  VALAX PRICER     │
-│  (streaming quotes)      (calibration, intraday)        (jit + vmap)     │
-│                                                              │           │
-│                              prices + Greeks + scenario P&L ◀┘           │
-│                                                              │           │
-│           ┌──────────────────────────────────────────────────┴───────┐  │
-│           ▼                                                           ▼  │
-│   STRATEGY / SIGNAL LAYER   (separate repo)              RISK & LIMITS   │
-│   edge? sizing? cost model? ─────────────┐               Greeks → hedge, │
-│                                          │               limit checks    │
-│                                          ▼                               │
-│                            EXECUTION / OMS  (separate repo)              │
-│                            spreads, market impact, fills, fees          │
-└────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    MD[/"<b>market data feed</b><br/>streaming quotes"/]
+
+    subgraph VALAX["VALAX core · jit + vmap"]
+        CAL["<b>calibration</b><br/>curves, surfaces, models<br/>recalibrated intraday"]
+        PR["<b>pricing</b><br/>price() over the book<br/>and candidate trades"]
+        GR["<b>Greeks & risk</b><br/>quote-space Greeks, Jacobians<br/>scenario P&L"]
+        CAL --> PR --> GR
+    end
+
+    subgraph PLAT["Trading platform · separate repos"]
+        STRAT["<b>strategy / signal</b><br/>edge? sizing? cost model?"]
+        RISK["<b>risk & limits</b><br/>limit checks, hedge decisions"]
+        EXE["<b>execution / OMS</b><br/>spreads, impact, fills, fees"]
+        BOOK[("<b>positions</b>")]
+    end
+
+    MD --> CAL
+    STRAT -. "candidate trade / hedge" .-> PR
+    GR -. "price, incremental risk,<br/>decision gradients" .-> STRAT
+    GR -- "Greeks, scenario P&L" --> RISK
+    STRAT -- "order, once the loop settles" --> EXE
+    RISK -- "pre-trade limits" --> EXE
+    EXE -- "fills" --> BOOK
+    BOOK -- "book to revalue" --> PR
 ```
 
-VALAX owns exactly one box in that diagram — the **pricer** — plus a strong assist on the **risk & limits** box (Greeks and scenario P&L). It owns *none* of the strategy box and *none* of the execution box. What makes the interface at the arrow more than a number, though, is that it carries **exact gradients**, not just prices: the strategy and hedging layers receive the Jacobian of value and P&L, which is the substance of [§ 2](#2-the-actual-novelty-differentiability-that-crosses-into-the-decision-layer). The three enabling strengths — **calibration robustness, easy Greeks, fast JIT/GPU** — all live inside that one box and are what make that differentiable interface trustworthy and fast.
+VALAX owns the **whole core** in that diagram: **calibration**, **pricing** and **Greeks & risk** (`valax.calibration`, `price()`, `valax.greeks` / `valax.risk`). It also gives a strong assist to the **risk & limits** box (Greeks and scenario P&L feed limit checks and hedge decisions). It owns *none* of the strategy box, *none* of the execution box, and not the positions store. Those live in the trading platform.
+
+The interface is a **loop**, not a one-way feed. Before an order leaves, the strategy layer sends VALAX a candidate trade or hedge and gets back its price, its incremental risk against the current book and, at the frontier, the gradient of its decision objective (the dotted arrows). It iterates, and only once that loop settles does an order go to execution, gated by pre-trade limits. Fills then update the positions, which VALAX revalues on the next cycle.
+
+What makes the loop more than a number is that it carries **exact gradients**, not just prices: the strategy and hedging layers receive the Jacobian of value and P&L, which is the substance of [§ 2](#2-the-actual-novelty-differentiability-that-crosses-into-the-decision-layer). The three enabling strengths — **calibration robustness, easy Greeks, fast JIT/GPU** — all live inside the VALAX core and are what make that differentiable interface trustworthy and fast enough to sit inside a pre-trade loop.
 
 The cadence assumption throughout this page is **intraday, not high-frequency**: revalue a book or a quote universe on a seconds-to-minutes loop, recalibrate surfaces as the market moves, refresh Greeks and Jacobians for hedging and limits. Intraday is the cadence that makes the differentiable interface *operationally live* — but note that cadence is the enabler, not the novelty. JAX's trace-compile-cache execution model fits that cadence well; it is the wrong tool for microsecond-latency HFT, and this page never pretends otherwise (see [§ 6](#6-latency-the-honest-numbers)).
 

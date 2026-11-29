@@ -8,7 +8,9 @@ or called directly (◇), is stated once, in the *Analytic* column of the
 exotic's closed form (digital, Margrabe / Kirk, Jamshidian, CMS, range
 accrual, …) is documented on its instrument guide, and the Heston COS
 semi-analytic pricer in [theory](../theory/stochastic-models.md) and
-[API: Pricing](../api/pricing.md).
+[API: Pricing](../api/pricing.md). When a closed form exists, and when it does
+not, is in
+[theory § 5.1](../theory/pricing-methods.md#51-analytical-closed-form).
 
 ## Black-Scholes-Merton
 
