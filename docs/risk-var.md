@@ -120,6 +120,100 @@ Three things follow, and they are the reason the port matters:
     (shocked) `MarketState` on every call (refusing a pre-bound model), so
     curve shocks reach the price through the market alone.
 
+### Seeing it: three VaRs of an option book
+
+Twenty thousand one-month spot scenarios, drawn with fat tails (Student-t, 4
+degrees of freedom, `keyed_parametric_scenarios`), applied to the long-call book
+of the [ladder figure](risk-revaluation-grids.md#seeing-it-where-the-taylor-expansion-runs-out)
+and revalued three ways:
+
+- **Full revaluation** (`group_scenario_pnl`), every scenario through `price()`;
+- **the delta-gamma waterfall** (`keyed_waterfall_pnl`), the Taylor
+  prediction from base-point sensitivities;
+- **delta-normal** (`keyed_parametric_var`), a closed-form VaR from the
+  first-order sensitivity and the covariance.
+
+The P&L distribution is strongly skewed: a long option can lose at most its
+premium (the dotted line), so the left tail is cut off. Delta-normal cannot see
+that: it assumes P&L is linear in the moves and symmetric, and so overstates
+the 99% VaR by more than half. The delta-gamma waterfall follows full
+revaluation closely in the tail that matters here. Both VaR and expected
+shortfall are read straight off the full-revaluation P&L vector as sample
+statistics; the expected shortfall sits below the premium, because the worst
+scenarios lose most of it and none can lose more.
+
+```python exec="on" html="on" source="tabbed-right" title="option_var_plot.py"
+import numpy as np
+import plotly.graph_objects as go
+from _figures import ACCENT, BLUE, CORAL, cached, n, render
+
+
+@cached
+def option_book_var(n_scenarios):
+    import jax
+    import jax.numpy as jnp
+
+    import valax
+    from valax.core import price
+    from valax.instruments.options import EuropeanOption
+    from valax.market import SeedRegistry, default_config, equity_snapshot
+    from valax.models import BlackScholesModel
+    from valax.risk import (KeyedFactorLayout, block_covariance, group_scenario_pnl,
+                            keyed_parametric_scenarios, keyed_parametric_var,
+                            keyed_sensitivities, keyed_waterfall_pnl)
+
+    _, world = equity_snapshot(SeedRegistry(master_seed=7, library_version=valax.__version__),
+                               default_config())
+    market = world.truth_market()
+    strikes = jnp.array([0.9, 1.0, 1.1]) * world.spot
+    options = EuropeanOption(strike=strikes, expiry=jnp.full(3, 0.25), is_call=True)
+    model = BlackScholesModel()
+
+    layout = KeyedFactorLayout.from_market_state(market, multiplicative=True)
+    df, vol, horizon = 4.0, 0.25, 21 / 252
+    # The t draws scale by sqrt(df / chi2): pass cov * (df - 2) / df so the variance matches.
+    target = vol ** 2 * horizon
+    cov_t = block_covariance(layout, {("spot", "_default_"): target * (df - 2) / df})
+    scenarios = keyed_parametric_scenarios(jax.random.PRNGKey(0), cov_t, layout, n_scenarios,
+                                           distribution="t", df=df)
+    sens = keyed_sensitivities(options, model, market, layout, second_order=True)
+    full = group_scenario_pnl(options, model, market, scenarios)
+    waterfall = jax.vmap(lambda sc: keyed_waterfall_pnl(sens, sc).predicted)(scenarios)
+    premium = sum(price(EuropeanOption(strike=k, expiry=jnp.array(0.25), is_call=True),
+                        model, market).price for k in strikes)
+    cov = block_covariance(layout, {("spot", "_default_"): target})   # same variance, normal
+    return dict(full=full, waterfall=waterfall, premium=premium,
+                delta_normal=keyed_parametric_var(sens, cov, confidence=0.99))
+
+
+d = option_book_var(n(20_000, 5_000))
+var = lambda x, a=0.99: -np.quantile(x, 1 - a)                  # loss as a positive number
+es = lambda x, a=0.975: -x[x <= np.quantile(x, 1 - a)].mean()
+full, wf, prem = d["full"], d["waterfall"], d["premium"]
+# Self-checks: losses capped at the premium; delta-normal overstates; delta-gamma is close.
+assert full.min() >= -prem - 1e-9
+assert d["delta_normal"] > 1.3 * var(full)
+assert abs(var(wf) - var(full)) < 0.15 * var(full)
+
+lo, hi = np.quantile(full, [0.0, 0.995])
+bins = dict(start=lo - 1, end=hi, size=(hi - lo) / 80)
+fig = go.Figure([
+    go.Histogram(x=full, xbins=bins, name="full revaluation", marker_color=BLUE, opacity=0.75),
+    go.Histogram(x=wf, xbins=bins, name="delta-gamma waterfall", marker_color=ACCENT, opacity=0.45),
+])
+lines = ((-var(full), f"VaR 99% (full) {var(full):.1f}", "white", "solid", "left"),
+         (-es(full), f"ES 97.5% (full) {es(full):.1f}", CORAL, "dash", "right"),
+         (-d["delta_normal"], f"VaR 99% (delta-normal) {d['delta_normal']:.1f}", ACCENT, "dash", "right"),
+         (-prem, f"premium {prem:.1f}", "rgba(255,255,255,0.5)", "dot", "right"))
+for i, (x, text, color, dash, side) in enumerate(lines):
+    fig.add_vline(x=x, line=dict(color=color, dash=dash, width=1.5))
+    fig.add_annotation(x=x, y=1 if i % 2 == 0 else 0.55, yref="paper", text=text, textangle=-90,
+                       showarrow=False, xanchor=side, yanchor="top", font=dict(size=11, color=color))
+fig.update_layout(barmode="overlay", xaxis_title="one-month P&L", yaxis_title="scenarios",
+                  legend=dict(x=0.62, y=0.95))
+print(render(fig, height=450))
+```
+
 ---
 
 ## Full-Revaluation VaR

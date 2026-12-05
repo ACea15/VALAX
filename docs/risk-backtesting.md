@@ -69,6 +69,141 @@ zone = basel_traffic_light(n_breaches=n_breaches, n_obs=250, confidence=0.99)
 
 For a 250-day window at 99% VaR: 0–4 breaches green, 5–9 yellow, ≥10 red — the multiplier on capital scales accordingly.
 
+### Seeing it: a VaR model that misses a regime change
+
+Two years of daily P&L on the long-call book of the
+[VaR figure](risk-var.md#seeing-it-three-vars-of-an-option-book), revalued in
+full through `price()` on daily spot moves (`keyed_parametric_scenarios`). The
+book and the starting market are held fixed every day, so this is the
+hypothetical P&L of a static position. Realised volatility is 20% in the first
+year and jumps to 35% in the second. Two 99% VaR models are backtested against
+it:
+
+- **static** delta-normal VaR (`keyed_parametric_var`) at the calm 20% vol;
+- the same VaR rescaled daily by an **EWMA** vol estimate ($\lambda = 0.94$)
+  from past returns. Delta-normal VaR is linear in $\sigma$, so rescaling is
+  exact for this model.
+
+Top: daily P&L, the two forecasts, and the breaches (crosses). Bottom: the
+breach count over the trailing 250 days against the Basel zones.
+
+- **The static model fails on its breach rate.** Three breaches in the calm
+  year (green), thirty in the second (deep red); Kupiec rejects the rate
+  overwhelmingly.
+- **The EWMA model adapts within a few weeks** (its VaR roughly doubles in the
+  first month of the new regime) and has three breaches in each year.
+- **The independence test barely notices.** Christoffersen's test asks whether
+  a breach today makes one tomorrow more likely. A sustained regime shift
+  raises the breach *rate* without much day-to-day dependence, so over the
+  two years the test gives a p-value near 0.07, short of a 5% rejection, while
+  the rate test and the rolling count are unambiguous. Each test answers its
+  own question, which is why the backtest reports all three.
+
+```python exec="on" html="on" source="tabbed-right" title="var_backtest_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, CORAL, GREEN, cached, render
+
+
+@cached
+def backtest_paths():
+    import jax
+    import jax.numpy as jnp
+
+    import valax
+    from valax.instruments.options import EuropeanOption
+    from valax.market import SeedRegistry, default_config, equity_snapshot
+    from valax.market.keyed_scenario import stack_keyed_scenarios
+    from valax.models import BlackScholesModel
+    from valax.risk import (KeyedFactorLayout, block_covariance, group_scenario_pnl,
+                            keyed_parametric_scenarios, keyed_parametric_var, keyed_sensitivities)
+
+    _, world = equity_snapshot(SeedRegistry(master_seed=7, library_version=valax.__version__),
+                               default_config())
+    market = world.truth_market()
+    options = EuropeanOption(strike=jnp.array([0.9, 1.0, 1.1]) * world.spot,
+                             expiry=jnp.full(3, 0.25), is_call=True)
+    model = BlackScholesModel()
+    layout = KeyedFactorLayout.from_market_state(market, multiplicative=True)
+    daily_cov = lambda vol: block_covariance(layout, {("spot", "_default_"): vol ** 2 / 252})
+
+    k1, k2 = jax.random.split(jax.random.PRNGKey(3))
+    calm = keyed_parametric_scenarios(k1, daily_cov(0.20), layout, 250)
+    stressed = keyed_parametric_scenarios(k2, daily_cov(0.35), layout, 250)
+    days = jax.tree.map(lambda a, b: jnp.concatenate([a, b]), calm, stressed)
+
+    sens = keyed_sensitivities(options, model, market, layout)
+    return dict(pnl=group_scenario_pnl(options, model, market, days),
+                returns=days.spot_shocks["_default_"],
+                var_static=keyed_parametric_var(sens, daily_cov(0.20), confidence=0.99))
+
+
+d = backtest_paths()
+pnl, r = d["pnl"], d["returns"]
+n_days, lam, sigma_calm = len(pnl), 0.94, 0.20 / np.sqrt(252)
+
+# EWMA vol forecast for day t uses returns up to t-1 only.
+var_ewma = np.empty(n_days)
+s2 = sigma_calm ** 2
+for t in range(n_days):
+    var_ewma[t] = d["var_static"] * np.sqrt(s2) / sigma_calm
+    s2 = lam * s2 + (1 - lam) * r[t] ** 2
+forecasts = {"static": np.full(n_days, d["var_static"]), "EWMA": var_ewma}
+
+from valax.risk import (basel_traffic_light, christoffersen_independence, kupiec_pof,
+                        var_breaches)
+
+results = {}
+for name, f in forecasts.items():
+    b = np.asarray(var_breaches(pnl, f))
+    rolling = np.array([b[max(0, t - 249): t + 1].sum() for t in range(n_days)])
+    year2 = b[250:]
+    results[name] = dict(breaches=b, rolling=rolling,
+                         zone1=basel_traffic_light(int(b[:250].sum()), 250, 0.99),
+                         zone2=basel_traffic_light(int(year2.sum()), 250, 0.99),
+                         kupiec=float(kupiec_pof(year2, 0.99)["p_value"]),
+                         christoffersen=float(christoffersen_independence(b)["p_value"]))  # both years
+st, ew = results["static"], results["EWMA"]
+# Self-checks: the static model is green in the calm year and red after the jump;
+# the EWMA model is not red in the second year.
+assert st["zone1"] == "green" and st["zone2"] == "red", (st["zone1"], st["zone2"])
+assert ew["zone2"] != "red" and ew["breaches"][250:].sum() < st["breaches"][250:].sum()
+
+day = np.arange(n_days)
+fig = make_subplots(rows=3, cols=1, shared_xaxes=False, row_heights=[0.5, 0.3, 0.2],
+                    vertical_spacing=0.08, specs=[[{"type": "xy"}], [{"type": "xy"}], [{"type": "table"}]])
+fig.add_bar(x=day, y=pnl, name="daily P&L", marker_color="rgba(255,255,255,0.35)", row=1, col=1)
+for (name, color) in (("static", ACCENT), ("EWMA", BLUE)):
+    fig.add_scatter(x=day, y=-forecasts[name], name=f"−VaR 99% ({name})", line=dict(color=color, width=2),
+                    legendgroup=name, row=1, col=1)
+    b = results[name]["breaches"]
+    fig.add_scatter(x=day[b], y=pnl[b], mode="markers", marker=dict(color=color, symbol="x", size=8),
+                    name=f"breach ({name})", legendgroup=name, showlegend=False, row=1, col=1)
+    fig.add_scatter(x=day, y=results[name]["rolling"], name=f"{name}", line=dict(color=color, width=2),
+                    legendgroup=name, showlegend=False, row=2, col=1)
+fig.add_hrect(y0=-0.5, y1=4.5, fillcolor=GREEN, opacity=0.12, line_width=0, row=2, col=1)
+fig.add_hrect(y0=4.5, y1=9.5, fillcolor=ACCENT, opacity=0.12, line_width=0, row=2, col=1)
+fig.add_hrect(y0=9.5, y1=max(st["rolling"].max(), 12) + 1, fillcolor=CORAL, opacity=0.12, line_width=0,
+              row=2, col=1)
+for row in (1, 2):
+    fig.add_vline(x=249.5, line=dict(color="rgba(255,255,255,0.4)", dash="dot"), row=row, col=1)
+fig.add_annotation(x=255, y=1, xref="x", yref="y domain", text="vol 20% → 35%", showarrow=False,
+                   xanchor="left", yanchor="top", font=dict(size=11))
+fig.add_table(header=dict(values=["model", "year-2 breaches", "year-2 zone", "Kupiec p (year 2)",
+                                  "Christoffersen p (2 years)"],
+                          fill_color="rgba(255,255,255,0.08)"),
+              cells=dict(values=[list(results), [int(v["breaches"][250:].sum()) for v in results.values()],
+                                 [v["zone2"] for v in results.values()],
+                                 [f"{v['kupiec']:.3g}" for v in results.values()],
+                                 [f"{v['christoffersen']:.3g}" for v in results.values()]],
+                         fill_color="rgba(0,0,0,0)"), row=3, col=1)
+fig.update_yaxes(title_text="P&L", row=1, col=1)
+fig.update_yaxes(title_text="breaches, last 250d", row=2, col=1)
+fig.update_xaxes(title_text="day", row=2, col=1)
+fig.update_layout(legend=dict(orientation="h", y=1.06), bargap=0)
+print(render(fig, height=720))
+```
+
 ---
 
 ## FRTB P&L Attribution Test

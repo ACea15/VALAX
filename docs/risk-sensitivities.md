@@ -233,6 +233,76 @@ with the discount curve's. Build the covariance with
 and, for a basis term, compute the sensitivities on an `as_basis_layout`
 layout.
 
+### Seeing it: one book, two coordinate systems
+
+Key-rate DV01s of a six-swap book on a synthetic OIS + 3M market, computed
+twice. Left, **per curve**: each curve's pillars move on their own. The OIS
+DV01 is small, because a swap's discounting effect nets out across its legs,
+and almost all of the risk sits on the 3M projection curve. Right, **rates +
+basis** (`as_basis_layout`): the OIS factor now moves *both* curves together
+and the basis moves the projection curve alone. The same risk regroups: the
+OIS factor carries the outright rate risk, and the basis factor carries the
+projection curve's share. The two pictures are the same derivative in
+different coordinates (the self-check verifies OIS(basis layout) = OIS + 3M
+pillar by pillar), but the second is the one to pair with a covariance,
+because the basis moves far less than rates and needs its own, much smaller
+variance.
+
+```python exec="on" html="on" source="tabbed-right" title="dv01_per_curve_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, TEAL, cached, render
+
+
+@cached
+def dv01_two_layouts():
+    import jax
+
+    import valax
+    from valax.calibration import calibrate_market
+    from valax.market import RatesWorldSpec, SeedRegistry, default_config, rates_snapshot, sample_swap_book
+    from valax.risk import KeyedFactorLayout, as_basis_layout, keyed_sensitivities
+
+    registry = SeedRegistry(master_seed=7, library_version=valax.__version__)
+    spec = RatesWorldSpec(pillar_years=(1, 2, 3, 5, 7, 10, 15, 20, 30))
+    snap, world = rates_snapshot(registry, default_config(), spec, bp_noise=0.5)
+    market = calibrate_market(snap.chain, snap.quotes, strict=True).market
+    swaps = sample_swap_book(registry, world, n_swaps=6, off_market_bp=25.0)
+    ois, proj = spec.ois_id, spec.projection_id("3M")
+
+    per_curve = KeyedFactorLayout.from_market_state(market)
+    basis = as_basis_layout(per_curve, proj, over=ois)
+    as_group = lambda swap: jax.tree.map(lambda x: x[None], swap)   # a one-trade group
+    out = {k: 0.0 for k in ("ois", "proj", "ois_b", "basis_b")}
+    for swap in swaps:            # different maturities: one group each, sensitivities add up
+        s1 = keyed_sensitivities(as_group(swap), None, market, per_curve)
+        s2 = keyed_sensitivities(as_group(swap), None, market, basis)
+        out["ois"] = out["ois"] + s1.key_rate_dv01(ois)
+        out["proj"] = out["proj"] + s1.key_rate_dv01(proj)
+        out["ois_b"] = out["ois_b"] + s2.key_rate_dv01(ois)
+        out["basis_b"] = out["basis_b"] + s2.key_rate_dv01(proj)    # the basis block, per pillar
+    out["pillars"] = [0, *spec.pillar_years]
+    return out
+
+
+d = dv01_two_layouts()
+# Self-checks: moving OIS with the basis held = moving both curves; the basis = the 3M curve.
+assert np.allclose(d["ois_b"], d["ois"] + d["proj"], rtol=1e-8, atol=1e-6)
+assert np.allclose(d["basis_b"], d["proj"], rtol=1e-8, atol=1e-6)
+
+labels = [f"{p}Y" for p in d["pillars"]][1:]            # the reference pillar never moves
+fig = make_subplots(rows=1, cols=2, shared_yaxes=True, horizontal_spacing=0.04,
+                    subplot_titles=["per curve", "rates + basis"])
+for col, series in ((1, (("ois", "OIS curve", BLUE), ("proj", "3M curve", ACCENT))),
+                    (2, (("ois_b", "OIS (moves both curves)", TEAL), ("basis_b", "3M − OIS basis", ACCENT)))):
+    for key, name, color in series:
+        fig.add_bar(x=labels, y=d[key][1:], name=name, marker_color=color, row=1, col=col)
+    fig.update_xaxes(title_text="pillar", row=1, col=col)
+fig.update_yaxes(title_text="PV change per +1 bp", row=1, col=1)
+fig.update_layout(barmode="group", legend=dict(orientation="h", y=1.15))
+print(render(fig, height=440))
+```
+
 !!! note "Which layout to use"
     `compute_flat_sensitivities` / `waterfall_pnl` take a `MarketData` and an
     opaque `pricing_fn`, and remain for one deprecation cycle. New code

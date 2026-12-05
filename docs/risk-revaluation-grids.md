@@ -69,6 +69,87 @@ pnl.out_of_range    # True where a move went past the outer rung
 This is the quick-start of `tests/test_risk/test_revaluation_grids.py::test_guide_example_runs`,
 which checks the total against full revaluation to `rel=1e-5`.
 
+### Seeing it: where the Taylor expansion runs out
+
+A spot ladder on a small book of long three-month calls (strikes 90%, 100% and
+110% of spot, priced off the market's smile with the vol held fixed), from −40%
+to +40% in 5% rungs. Left: the full-revaluation ladder against the first- and
+second-order predictions from the base-point sensitivities. Right: what the
+delta-gamma prediction misses.
+
+- **Near the base point the sensitivities are enough.** Within ±5% the
+  delta-gamma prediction is within a few cents of full revaluation.
+- **Far out, it fails in both directions.** On the downside the book cannot
+  lose more than its premium (about 16), so the full ladder flattens there.
+  Delta alone falls straight through that floor (−51 at −40%), and adding
+  gamma overcorrects: the parabola turns back up and predicts a loss of only
+  about 1. On the upside the calls go deep in the money, their gamma fades,
+  and the parabola overshoots. The delta-gamma miss reaches 14 at −40% and 18
+  at +40%, on a ladder spanning about 100.
+
+That gap is exactly the higher-order P&L a ladder carries and a set of
+sensitivities cannot: the reason both are reported.
+
+```python exec="on" html="on" source="tabbed-right" title="spot_ladder_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, TEAL, cached, render
+
+
+@cached
+def spot_ladder():
+    import jax.numpy as jnp
+
+    import valax
+    from valax.instruments.options import EuropeanOption
+    from valax.market import SeedRegistry, default_config, equity_snapshot
+    from valax.models import BlackScholesModel
+    from valax.risk import KeyedFactorLayout, keyed_sensitivities, parallel_direction, revaluation_grid
+
+    _, world = equity_snapshot(SeedRegistry(master_seed=7, library_version=valax.__version__),
+                               default_config())
+    market = world.truth_market()                       # curve, spot, dividend, smile
+    options = EuropeanOption(strike=jnp.array([0.9, 1.0, 1.1]) * world.spot,
+                             expiry=jnp.full(3, 0.25), is_call=True)
+    model = BlackScholesModel()                         # vol, rate, dividend read from the market
+
+    layout = KeyedFactorLayout.from_market_state(market, multiplicative=True)  # relative spot moves
+    direction = parallel_direction(layout, "spot", "_default_")
+    levels = jnp.linspace(-0.4, 0.4, 17)
+    grid = revaluation_grid(options, model, market, direction, levels, layout=layout)
+    sens = keyed_sensitivities(options, model, market, layout, second_order=True)
+
+    (label,) = direction
+    return dict(levels=levels, full=grid.ladder(label),
+                delta=sens.block("spot", "_default_")[0],
+                gamma=sens.gamma_block("spot", "_default_")[0, 0])
+
+
+d = spot_ladder()
+h, full = d["levels"], d["full"]
+first = d["delta"] * h
+second = first + 0.5 * d["gamma"] * h ** 2
+miss = full - second
+# Self-checks: exact at the base point; good within ±5%; badly off at ±40%.
+assert abs(full[len(h) // 2]) < 1e-10
+assert np.abs(miss[np.abs(h) <= 0.05 + 1e-9]).max() < 0.05
+assert abs(miss[0]) > 5 and abs(miss[-1]) > 5
+
+fig = make_subplots(rows=1, cols=2, column_widths=[0.62, 0.38], horizontal_spacing=0.1,
+                    subplot_titles=["P&L ladder", "full − delta-gamma"])
+fig.add_scatter(x=100 * h, y=full, mode="lines+markers", name="full revaluation",
+                line=dict(color="white", width=2.5), row=1, col=1)
+fig.add_scatter(x=100 * h, y=first, name="delta only", line=dict(color=BLUE, dash="dot", width=2), row=1, col=1)
+fig.add_scatter(x=100 * h, y=second, name="delta + gamma", line=dict(color=ACCENT, dash="dash", width=2),
+                row=1, col=1)
+fig.add_bar(x=100 * h, y=miss, marker_color=TEAL, showlegend=False, row=1, col=2)
+for col in (1, 2):
+    fig.update_xaxes(title_text="spot move (%)", row=1, col=col)
+fig.update_yaxes(title_text="P&L", row=1, col=1)
+fig.update_layout(legend=dict(x=0.02, y=0.98))
+print(render(fig, height=430))
+```
+
 ## Directions
 
 A direction is a vector in the coordinates of a

@@ -68,6 +68,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[docs]"
 
+      # Build-time figures (docs/_figures) memoise their computations on disk,
+      # keyed on the figure code and a fingerprint of valax/. Persisting the
+      # cache means a run only recomputes figures whose code or library inputs
+      # changed; a cold build is several minutes of JIT and calibration. The
+      # cache is an optimisation only: a stale or missing entry is recomputed.
+      - name: Restore figure cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/docs-figures
+          key: docs-figures-${{ hashFiles('valax/**/*.py', 'docs/**/*.md', 'docs/_figures/*.py') }}
+          restore-keys: |
+            docs-figures-
+
       - name: Build site
         run: mkdocs build --strict
 

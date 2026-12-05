@@ -77,6 +77,89 @@ r2 = model.r_squared_per_pillar(returns)   # shape (n_pillars,)
 
 On a well-behaved yield curve every entry should be ≥ 0.95; ≥ 0.99 at every pillar is the typical bar for production rates risk.
 
+### Seeing it: level, slope and curvature
+
+The figure fits the model to 500 days of a synthetic curve history whose daily
+moves are driven by three Nelson–Siegel factors (6, 4 and 3 bp a day) plus
+0.3 bp of pillar-level noise, built by bumping a bootstrapped OIS curve as
+[example 19](../examples.md#unified-calibration-pricing-and-risk) does. Left:
+the three loadings (columns of `model.jacobian`). Right: the share of variance
+each component explains.
+
+- **The classic shapes come back:** PC1 moves every pillar the same way
+  (level), PC2 changes sign once (slope), PC3 twice (curvature).
+- **Three components explain almost everything** (99.8% here, PC1 alone
+  98%), because three factors generated the data; the rest is the pillar
+  noise. Level dominates because the level factor is the largest and moves
+  every pillar.
+- **The components are not the generating factors.** PCA returns orthogonal
+  directions ordered by variance, so the recovered slope and curvature are
+  mixtures of the Nelson–Siegel shapes, not copies of them. The factor model is
+  a description of the covariance, not of the economics.
+
+```python exec="on" html="on" source="tabbed-right" title="rates_pca_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, TEAL, cached, n, render
+
+
+@cached
+def rates_pca(n_days):
+    import jax
+    import jax.numpy as jnp
+
+    import valax
+    from valax.calibration import calibrate_market
+    from valax.dates.daycounts import year_fraction
+    from valax.market import RatesWorldSpec, SeedRegistry, default_config, rates_snapshot
+    from valax.risk.factors import fit_rates_pca, zero_rate_returns_from_snapshots
+    from valax.risk.shocks import bump_curve_zero_rates
+
+    registry = SeedRegistry(master_seed=7, library_version=valax.__version__)
+    spec = RatesWorldSpec(pillar_years=(1, 2, 3, 5, 7, 10, 15, 20, 30))
+    snap, _ = rates_snapshot(registry, default_config(), spec, bp_noise=0.5)
+    curve = calibrate_market(snap.chain, snap.quotes, strict=True).market.curves[spec.ois_id]
+    t = year_fraction(curve.reference_date, curve.pillar_dates, curve.day_count)[1:]
+
+    # A history driven by three Nelson-Siegel factors (λ = 2Y), plus pillar noise.
+    x = t / 2.0
+    ns_slope = (1.0 - jnp.exp(-x)) / x
+    shapes = jnp.stack([jnp.ones_like(t), ns_slope, ns_slope - jnp.exp(-x)], axis=1)
+    k_f, k_e = jax.random.split(jax.random.PRNGKey(0))
+    daily = (jax.random.normal(k_f, (n_days, 3)) * jnp.array([6e-4, 4e-4, 3e-4])) @ shapes.T
+    daily = daily + 3e-5 * jax.random.normal(k_e, (n_days, t.shape[0]))
+    history = [bump_curve_zero_rates(curve, jnp.concatenate([jnp.zeros(1), z]))
+               for z in jnp.cumsum(daily, axis=0)]
+
+    returns = zero_rate_returns_from_snapshots(history, curve.pillar_dates[1:])
+    model = fit_rates_pca(returns, t, n_components=3)
+    total_var = jnp.trace(jnp.cov(returns.T))
+    return dict(t=t, loadings=model.jacobian, share=model.eigenvalues / total_var,
+                explained=model.fraction_explained)
+
+
+d = rates_pca(n(500, 150))
+L = d["loadings"]
+sign_changes = [int(np.sum(np.diff(np.sign(L[:, k])) != 0)) for k in range(3)]
+# Self-checks: three PCs explain the history; level / slope / curvature sign patterns.
+assert d["explained"] > 0.95
+assert np.all(L[:, 0] > 0) and sign_changes[1] == 1 and sign_changes[2] == 2, sign_changes
+
+fig = make_subplots(rows=1, cols=2, column_widths=[0.65, 0.35], horizontal_spacing=0.1,
+                    subplot_titles=["loadings", "variance explained"])
+for k, (name, color) in enumerate((("PC1 level", ACCENT), ("PC2 slope", BLUE), ("PC3 curvature", TEAL))):
+    fig.add_scatter(x=d["t"], y=L[:, k], mode="lines+markers", name=name,
+                    line=dict(color=color, width=2.5), row=1, col=1)
+    fig.add_bar(x=[f"PC{k + 1}"], y=[100 * d["share"][k]], marker_color=color, showlegend=False,
+                text=[f"{100 * d['share'][k]:.1f}%"], textposition="outside", row=1, col=2)
+fig.add_hline(y=0, line=dict(color="rgba(255,255,255,0.3)", dash="dot"), row=1, col=1)
+fig.update_xaxes(title_text="pillar (years)", type="log", row=1, col=1)
+fig.update_yaxes(title_text="loading", row=1, col=1)
+fig.update_yaxes(title_text="% of variance", range=[0, 112], row=1, col=2)
+fig.update_layout(legend=dict(orientation="h", y=1.15), margin=dict(t=80))
+print(render(fig, height=430))
+```
+
 ---
 
 ## 4. Shock a curve, price the trade
