@@ -5,7 +5,9 @@ that were subtle, expensive to find, and *generalisable*. It is a different
 register from the other docs:
 
 - It is **not** [`research-ideas.md`](../research-ideas.md) — those are future
-  explorations. These are mistakes already made and fixed.
+  explorations. These are mistakes already made, and almost all of them fixed;
+  an entry marked **open** has been diagnosed and reproduced but not yet fixed,
+  and is recorded so that nobody trusts the affected numbers in the meantime.
 - It is **not** the [architecture specs](pde-design.md) — those describe how the
   code is *meant* to work. This page records how it *failed* to, and how we
   found out.
@@ -23,6 +25,8 @@ signals → root cause → fix → the generalisable lesson.
 | [4](#4-measure-the-convergence-order-not-the-error-cashflow-date-snapping) | Coupon-date snapping swamped a second-order scheme | Small absolute error ≠ correct; and agreeing with an engine that shares your approximation is not validation |
 | [5](#5-a-value-correct-guard-with-no-derivative-jnpwhere-on-a-removable-singularity) | `jnp.where` pinned Hagan's `z/x(z)` to a constant at the money | A guard can be exact in value and empty in derivative; and two adjoints agreeing proves nothing if they share the broken primitive |
 | [6](#6-graph-size-is-a-cost-an-unrolled-series-made-a-gradient-compile-for-seven-minutes) | An expanded double-sum series in the piecewise G2++ variance term | In traced code, graph size is a cost of its own — invisible to value tests and run-time benchmarks |
+| [7](#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input) (**open**) | PDE grid width and tree nodes move with vol / spot, so volga (PDE) and gamma, vanna, volga (tree) are wrong by autodiff and by a converged bump | A converged finite difference that agrees with autodiff and stays wrong under refinement means the function is not smooth — a grid is part of the method; hold it constant while differentiating |
+| [8](#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink) (**open**) | Monte Carlo gamma is zero; vanna and volga raise, then run and come out biased | Making a derivative run is not making it right; a pathwise second derivative never sees a payoff kink |
 
 ## Runnable reproductions
 
@@ -39,6 +43,8 @@ diverges: the point is to *observe* the failure, not to avoid it.
 | [`01_sabr_vol_convention_mismatch.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/01_sabr_vol_convention_mismatch.py) | — (calibration-convention mismatch; no PDE counterpart here) |
 | [`02_where_guard_kills_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/02_where_guard_kills_the_derivative.py) | [entry 5](#5-a-value-correct-guard-with-no-derivative-jnpwhere-on-a-removable-singularity) |
 | [`03_unrolled_series_compile_time.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/03_unrolled_series_compile_time.py) | [entry 6](#6-graph-size-is-a-cost-an-unrolled-series-made-a-gradient-compile-for-seven-minutes) |
+| [`04_moving_mesh_breaks_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/04_moving_mesh_breaks_the_derivative.py) | [entry 7](#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input) (open) |
+| [`05_pathwise_second_derivative_of_a_kink.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/05_pathwise_second_derivative_of_a_kink.py) | [entry 8](#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink) (open) |
 
 ---
 
@@ -719,3 +725,294 @@ Corollaries:
 A runnable reproduction, with both writings of the series, the HLO census,
 compile timings and the broadcast trick, is
 [`examples/pitfalls/03_unrolled_series_compile_time.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/03_unrolled_series_compile_time.py).
+
+---
+
+## 7. Autodiff differentiates the function you wrote: a mesh that moves with the input
+
+**Status: open.** Diagnosed and reproduced; the code is unchanged. Until it is
+fixed, PDE volga and tree gamma, vanna and volga from VALAX are not reliable
+by autodiff *or* by a converged bump (see the working rule in
+[Greeks § 6.4](../theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences)).
+
+**Context.** The 1-D Black–Scholes PDE (`pde_price`, grid from
+`uniform_log_spot_grid` in `valax/pricing/pde/grids.py`) and the CRR tree
+(`binomial_price`). Found while building the engines × Greeks figure in
+[Greeks § 6.4](../theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences),
+not by a test.
+
+### Symptom
+
+One-year call, strike 100, 20% vol, 3% rate, at spot 70. Closed-form volga
+114.539. Autodiff volga through `pde_price`, and central second differences in
+vol for a range of bumps $h$:
+
+| Grid (spot × time) | autodiff | $h$ = 3e-2 | 1e-2 | 3e-3 | 1e-3 | 1e-4 | 1e-5 |
+|---|---|---|---|---|---|---|---|
+| 300 × 200 | **−22.621** | 113.327 | 113.755 | 114.089 | −22.621 | −22.621 | −22.619 |
+| 600 × 400 | **−22.504** | 113.379 | 114.121 | 114.542 | 81.410 | −22.504 | −22.503 |
+
+At the money the same autodiff volga is right. The tree fails in more Greeks:
+at 400 steps autodiff gamma is **exactly zero**, delta is off by −0.019 (at
+3200 steps by +0.0068: the error falls only like $1/\sqrt{n}$ and changes
+sign), vega is 2.6% off, volga 93% and vanna more than 100%.
+
+### The misleading signals (what it was *not*)
+
+1. **A one-vol-point bump matched the closed form, so autodiff looked
+   broken.** The natural reading is "a bug in the derivative". But that bump
+   was never a converged finite difference. Shrinking it, the estimate drifts
+   (113.3, 113.8, 114.1) and then settles on a plateau at exactly the
+   autodiff value, which holds over two decades of $h$ before round-off. The
+   *converged* finite difference agrees with autodiff.
+2. **Every way of taking the derivative agreed.** Reverse-over-reverse,
+   forward-over-reverse and forward-over-forward give identical numbers, and
+   so does replacing the `lineax` tridiagonal solve with a dense one. That
+   correctly rules out a custom adjoint or a solver rule, but it is easy to
+   read as "then it must be discretisation error", which points at grid
+   refinement.
+3. **Grid refinement does not help**: the plateau moves from −22.62 to −22.50
+   on a grid twice as fine. That looks like a missing term rather than a
+   discretisation error, and sends the search into the operator.
+4. **At the money it is fine**, which is where most PDE Greek tests live.
+5. **The design note argued for the current behaviour.** The
+   [PDE design note](pde-design.md#read-off-grid-detachment-and-second-order-greeks-gamma)
+   detaches spot from the grid and states that `vol` is left live on purpose
+   ("detaching them regresses vega"). The measurement below says the opposite
+   for the 1-D European; what that sentence was based on is not yet found.
+
+### Root cause
+
+Autodiff is exact for the function as written; the function is not smooth in
+vol. `pde_price` builds its grid inside the priced function, with half-width
+$4\sigma\sqrt{T}$ around spot. As vol moves, every node slides, and the nodes
+near the strike cross it. At spot 70 on the 300-node grid a node crosses the
+strike about every 0.003 of vol (the cell is 0.0054 in log spot, and a node at
+the strike's distance from the centre moves 1.8 per unit of vol). Each
+crossing changes how the payoff kink is sampled, so the price carries a
+wiggle of that period on top of the smooth true price.
+
+**Bumping is not immune: a bumped re-price rebuilds the grid too.** A bump
+smaller than the wiggle period measures its curvature, which is why the
+converged finite difference reproduces autodiff. A bump of a few periods
+averages over the wiggle and lands near the true volga, but that is a
+pre-asymptotic accident with no plateau of its own, not a derivative.
+
+**Why refinement does not help:** the wiggle's amplitude shrinks like the
+discretisation error, $O(\Delta x^2)$, but its period shrinks like $\Delta x$,
+so its second derivative stays $O(1)$. The price converges and volga does not
+(the first derivatives converge, at first order: vega is 0.5–1.2% off). At the
+money the strike sits at the grid centre, which the scaling leaves fixed, so
+no node ever crosses it.
+
+Holding the grid constant confirms it. Build the grid once at the base inputs
+(spot 70, vol 0.2), and reuse it for the autodiff pass and for every bumped
+re-price, with the operator coefficients and the read-off still live:
+
+| Constant grid | autodiff | $h$ = 3e-2 | 1e-2 | 3e-3 | 1e-3 | 1e-4 | 1e-5 |
+|---|---|---|---|---|---|---|---|
+| 300 × 200 | 114.516 | 113.440 | 114.398 | 114.506 | 114.515 | 114.516 | 114.516 |
+| 600 × 400 | 114.533 | 113.457 | 114.415 | 114.523 | 114.532 | 114.533 | 114.535 |
+
+The finite differences converge to the autodiff value, and that value
+converges to the closed form under refinement, as a discretisation error
+should. The vega error drops to 0.005% across spots 70–130.
+
+**The same trap is live in spot, for bumps only.** The grid is centred on
+`lax.stop_gradient(spot)`, which fixed autodiff gamma (it is 0.008797 against
+an exact 0.008795). But `stop_gradient` only affects autodiff; a bumped
+re-price still re-centres the grid on the bumped spot, so the grid moves
+rigidly with spot. Bumped gamma through `pde_price`: 0.008803 at $h = 3$,
+0.008659 at 1, 0.008257 at 0.3 and **0.000000 for every $h \le 0.1$**. The
+converged bumped gamma is zero, which is exactly the co-moving-grid collapse
+the design note describes for autodiff. Today autodiff and bump-and-reprice
+through `pde_price` differentiate two different functions.
+
+**The tree has no grid to hold constant.** Its nodes $S u^j d^{n-j}$, with
+$u = e^{\sigma\sqrt{\Delta t}}$, *are* the method, and they move with both spot
+and vol. At a fixed number of steps the price is piecewise linear in spot.
+Bumped delta at 400 steps converges, for $h \le 0.1$, to 0.066706, the
+autodiff value, against an exact 0.062592. A 1-unit bump gives 0.062095 and a
+3-unit bump 0.064025: an average whose accuracy depends on the bump relative
+to the node spacing, not a converged derivative.
+
+### The fix (not yet applied)
+
+- **PDE: the grid is numerical configuration, not a function of the
+  differentiated inputs.** A helper may choose it from reference spot and vol,
+  but that choice happens outside the function being differentiated, and the
+  grid is then held constant for the autodiff pass and for bumped re-prices
+  alike. `stop_gradient` inside the pricer gives the right autodiff value but
+  leaves bumps moving the grid (the trade-off, measured, is
+  [JAX Patterns § 7](jax-patterns.md#7-stop_gradient-and-numerical-scaffolds)). For scenario revaluation with large shocks a
+  grid fixed at the base inputs must be wide enough, or rebuilt per scenario;
+  that is valuation, not differentiation, so rebuilding is fine there.
+- **Tree:** a lattice centred on a constant reference spot with an
+  interpolated read-off (which makes it a fixed-grid scheme), a smoothed
+  terminal payoff, or documented bump Greeks with a bump wider than the node
+  spacing $S\sigma\sqrt{T/n}$ and the bias that implies.
+- **Audit the other meshes sized by a differentiated input:** the barrier
+  recipe's half-width (proportional to the model vol), `centred_state_grid`
+  for the short-rate PDEs, and the Hull-White tree's $\Delta x = \sigma\sqrt{3\,\Delta t}$,
+  whose bucketed vega feeds per-trade calibration risk.
+
+### The generalisable lesson
+
+> **Autodiff differentiates the function you wrote. If a converged finite
+> difference agrees with it and both stay wrong under refinement, the
+> discrete function's derivative does not converge: fix the function, not the
+> derivative. A grid is part of the numerical method, so hold it constant
+> while differentiating, for autodiff and for bumps.**
+
+Corollaries:
+
+- **Run a convergence study on the finite difference, not one bump.** Shrink
+  $h$ until the estimate stops changing, before round-off takes over at very
+  small $h$, and compare autodiff with that plateau:
+    - autodiff ≠ plateau: a derivative bug (a guard, a custom rule, a
+      `stop_gradient` in the wrong place);
+    - autodiff = plateau, and the plateau approaches the reference as the grid
+      is refined: ordinary discretisation error;
+    - autodiff = plateau, and the plateau does not move under refinement: the
+      discrete function is not smooth enough to differentiate (a moving mesh,
+      a kink);
+    - a bump that matches the reference only outside any plateau is an
+      average, not a derivative.
+- **A scaffold is not part of the model.** A grid, a lattice or a quadrature
+  node set is there to compute the value. Letting it depend on the inputs is a
+  modelling choice nobody made on purpose, and `stop_gradient` only hides that
+  choice from autodiff.
+- **Fixing one input is not fixing the class.** The spot half of this trap was
+  found, fixed for autodiff and documented; the vol half, and the bumped spot
+  half, sat next to it.
+- **Test Greeks away from the money.** The symmetric point is the one place a
+  moving mesh is harmless.
+
+A runnable reproduction, with both convergence studies, the constant grid and
+the tree, is
+[`examples/pitfalls/04_moving_mesh_breaks_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/04_moving_mesh_breaks_the_derivative.py).
+
+---
+
+## 8. Making a second derivative run is not making it right: pathwise Greeks of a kink
+
+**Status: open.** Diagnosed and reproduced; the code is unchanged. Until it is
+fixed, take Monte Carlo gamma, vanna and volga by bumping with a common key
+and a bump of a few units of spot, or smooth the payoff.
+
+**Context.** Monte Carlo pricing of a European call (`mc_price`, GBM paths from
+`generate_gbm_paths`, which solves the SDE with `diffrax`). Found while
+building the same figure as entry 7.
+
+### Symptom
+
+One-year at-the-money call, 20% vol, 3% rate, 20,000 paths. Exact: gamma
+0.0193, vanna −0.0967, volga 2.4167. By autodiff:
+
+| Pathwise autodiff | gamma | vanna | volga |
+|---|---|---|---|
+| `greeks()` (reverse over reverse), default adjoint | 0 | raises | raises |
+| `diffrax.DirectAdjoint` | 0 | 0.3844 | −9.7237 |
+| `DirectAdjoint`, softplus payoff, width 2 | 0.0186 | −0.0736 | 7.5381 |
+| width 1 | 0.0187 | −0.0806 | 3.3922 |
+| width 0.5 | 0.0187 | −0.0820 | 2.3460 |
+
+Delta and vega by autodiff are right to Monte Carlo accuracy.
+
+### The misleading signals (what it was *not*)
+
+1. **The error looked like a library bug.** "Reverse-mode differentiation does
+   not work for `lax.while_loop`…" reads as a defect to work around. It is a
+   documented limitation, and VALAX was asking for the one mode diffrax does
+   not offer (below).
+2. **Making it go away produced plausible numbers.** With `DirectAdjoint`
+   every Greek runs and returns a finite value of a reasonable size. A volga
+   of −9.7 is wrong in sign, but nothing raises, warns or returns NaN. A run
+   that succeeds is the strongest false signal there is.
+3. **Every route that runs gives the same number.** Reverse-over-reverse and
+   forward-over-reverse, `DirectAdjoint` or the default adjoint, all agree
+   to every printed digit (volga −9.7237). Agreement between autodiff modes
+   only says they compute the same derivative of the same function.
+4. **Gamma being exactly zero looks like a different, known problem** (the
+   pathwise gamma of a call, [Greeks § 6.3](../theory/greeks.md#63-pathwise-method-for-mc-greeks)),
+   so it is easy to treat vanna and volga as a separate, purely technical
+   failure. They are the same failure, partly hidden.
+
+### Root cause
+
+Two independent causes, either of which is enough to spoil the result.
+
+- **Library (makes them fail).** diffrax's default adjoint,
+  `RecursiveCheckpointAdjoint`, supports one reverse pass. Its backward pass is
+  a `while_loop` with dynamic bounds, which cannot be reverse-differentiated
+  again; and it is a `custom_vjp`, which cannot be forward-differentiated. Both
+  are documented: the
+  [`RecursiveCheckpointAdjoint` reference](https://docs.kidger.site/diffrax/api/adjoints/)
+  says it "cannot be forward-mode autodifferentiated" and points to
+  `DirectAdjoint` for both modes, and the
+  [second-order sensitivities example](https://docs.kidger.site/diffrax/examples/hessian/)
+  takes second derivatives as `jax.hessian` (forward over reverse), adding
+  `adjoint=DirectAdjoint()` when saving with `SaveAt(ts=...)`. VALAX's
+  `greeks()` takes second order as reverse over reverse
+  (`jax.grad(jax.grad(...))`), the mode the default adjoint never supports, and
+  `generate_gbm_paths` saves with `SaveAt(ts=...)`, so forward over reverse
+  fails too ("can't apply forward-mode autodiff (jvp) to a custom_vjp
+  function"). Which combination of save mode, adjoint and composition runs,
+  and what `DirectAdjoint` costs, is measured in
+  [JAX Patterns § 9](jax-patterns.md#9-diffrax-adjoints-and-higher-order-derivatives).
+
+- **Mathematics (makes them wrong).** The payoff $\max(S_T - K, 0)$ has a kink.
+  Its second derivative in $S_T$ is a spike at the strike, and the exact
+  second-order Greek includes the probability mass of paths crossing it. A
+  pathwise derivative differentiates each path at a fixed point and never
+  lands on the spike. Gamma loses all of that term (exactly zero); vanna and
+  volga, which also have smooth parts from $\partial S_T/\partial\sigma$, lose
+  part of it and come out biased. Smoothing the kink restores the mass, at a
+  bias set by the smoothing width: gamma and vanna converge quickly, volga
+  only as the width shrinks.
+
+A convergence study on the bumped gamma (common random numbers) shows the same
+thing from the other side. It has no plateau at the true value: 0.0187 at
+$h = 5$, 0.0188 at 2 and 1, then drifting with the noise of the few paths
+whose kink falls inside the bump (0.020 at 0.5, 0.024 at 0.02), and **zero for
+every $h \le 10^{-3}$**, the pathwise value. For each fixed set of paths the
+price is piecewise linear in spot; the finite difference converges to that
+function's derivative, as autodiff does.
+
+### The fix (not yet applied)
+
+1. **Make them run:** take second order as forward over reverse
+   (`jax.hessian`, as diffrax documents), with `DirectAdjoint` or a terminal
+   `SaveAt` where the paths are not needed; or an exact GBM sampler written
+   with `lax.scan`, which also removes the Euler bias of the current paths.
+2. **Make them right:** a smoothed payoff with the width / bias trade-off
+   measured and stated, the likelihood-ratio or a mixed pathwise–likelihood-
+   ratio estimator, or a conditional expectation over the last step. Or refuse
+   second-order Monte Carlo Greeks by autodiff.
+
+### The generalisable lesson
+
+> **Making a derivative run is not making it right. A pathwise derivative
+> never sees a kink, so any pathwise second derivative of a kinked payoff is
+> biased, even when every first derivative is fine.**
+
+Corollaries:
+
+- **Read the library's documented differentiation modes before working
+  around an error.** Here the error was the documented boundary of the
+  default adjoint, and the documented route existed.
+- **Validate after unblocking.** When a configuration change turns an error
+  into a number, that number has had no test at all. Check it against a
+  converged finite difference *and* a closed form before trusting it: the
+  finite difference alone agrees with the biased value.
+- **A failure can have two causes on two levels.** Here a library limitation
+  sat on top of a mathematical one; removing the first exposed the second.
+  Ask whether the derivative *exists* pathwise before asking how to compute
+  it.
+- **First-order success does not carry to second order.** Pathwise delta and
+  vega of a call are unbiased because the kink has measure zero; one
+  derivative further, the kink is all that is left.
+
+A runnable reproduction, with both adjoints, both save modes, the smoothing
+sweep and the finite-difference convergence study, is
+[`examples/pitfalls/05_pathwise_second_derivative_of_a_kink.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/05_pathwise_second_derivative_of_a_kink.py).

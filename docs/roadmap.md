@@ -15,7 +15,7 @@ This roadmap organizes every missing piece into prioritized tiers. Each tier unl
 | **Instruments** | **Priced:** `EuropeanOption`, `AmericanOption`, `EquityBarrierOption`, `AsianOption`, `LookbackOption`, `VarianceSwap`, `DigitalOption`, `SpreadOption`, `WorstOfBasketOption`; `ZeroCouponBond`, `FixedRateBond`, `FloatingRateBond`, `CallableBond`, `PuttableBond`; `Caplet`, `Cap`, `InterestRateSwap`, `Swaption`, `BermudanSwaption`, `OISSwap`, `CrossCurrencySwap`, `TotalReturnSwap`, `CMSSwap`, `CMSSpreadSwap`, `CMSCapFloor`, `RangeAccrual`; `ZeroCouponInflationSwap`, `YearOnYearInflationSwap`, `InflationCapFloor`; `FXForward`, `FXVanillaOption`; `FixedLeg`, `FloatingLeg`, `MultiLegSwap` — the leg representation, carrying compounding conventions, an amortising notional and a curve descriptor **per leg** ([Tier 1.4](#14-trade-representation-and-cashflow-engine)). **Pytree defined, pricer on the roadmap:** `ConvertibleBond`, `CompoundOption`, `ChooserOption`, `Autocallable`, `Cliquet`, `FXBarrierOption`, `QuantoOption`, `TARF`, `FXSwap`, `CDS`, `CDOTranche` |
 | **Models** | Black-Scholes, **Heston (MC + Fang-Oosterlee COS semi-analytic)**, SABR (analytic + MC), LMM (MC with PCA factors), **Hull-White (analytic ZCB, trinomial tree, MC, PDE)**, **G2++ (two-factor Gaussian; MC + PDE)**, **Cheyette (quasi-Gaussian 1F/2F skew; MC + PDE)** — all three short-rate models with constant or piecewise-constant σ(t), **Local Volatility (Dupire from SVI/SABR/Grid surfaces; MC + PDE)**, **SLV (Heston × leverage; MC)**, **Multi-asset GBM (correlated)** |
 | **Pricing** | Black-Scholes, Black-76, Bachelier, SABR analytic; **Heston Fang-Oosterlee COS**; **Dupire local vol (Gatheral IV-space)**; Monte Carlo (GBM, Heston, SABR, Local Vol, **SLV**, **multi-asset GBM**, LMM, **Hull-White**, **G2++**, **Cheyette**); Crank-Nicolson 1-D PDE; **2-D ADI PDE (Heston)**; **short-rate PDE (Hull-White, G2++, Cheyette)**; CRR binomial tree; Hull-White trinomial tree |
-| **Greeks** | 1st order (delta, vega, rho) and 2nd order (gamma, vanna, volga) via autodiff; key-rate durations via curve pytree differentiation |
+| **Greeks** | 1st order (delta, vega, rho) and 2nd order (gamma, vanna, volga) via autodiff; key-rate durations via curve pytree differentiation. **Known defects (open):** PDE volga, CRR-tree gamma / vanna / volga and Monte Carlo gamma / vanna / volga by autodiff are wrong ([§ 5.8](#58-autodiff-greeks-through-numerical-engines)) |
 | **Curves** | `DiscountCurve` with log-linear interpolation, flat extrapolation (the only interpolation mode shipped). Keyed multi-curve container `CurveGraph` / `CurveSpec`; joint multi-curve Newton bootstrap `bootstrap_curve_graph` over 11 quote types, returning a `CalibrationResult` (traceable convergence, repricing residuals, `condition_number()`; fitted quotes via `fitted_curve_quotes`); market-quote sensitivity `quote_jacobian` via implicit differentiation; `SurvivalCurve`, `InflationCurve`, `FixingHistory`, pluggable futures-convexity hooks |
 | **Dates** | Act/360, Act/365, **Act/Act (ISDA, exact)**, 30/360, **Bus/252**; ordinal-based date arithmetic; schedule generation with day-of-month preservation, end-of-month rolls and short/long front/back **stubs**, returning `(accrual_start, accrual_end, payment_dates)`; **accrued interest and clean/dirty prices**; **business-day calendars and adjustment** for TARGET, SOFR/SIFMA, NYSE, London, Tokyo and Brazil, with union/intersection for cross-currency ([Tier 1.3](#13-business-calendars-and-holiday-schedules)). Adjustment is opt-in — the default convention remains `"unadjusted"` |
 | **Calibration** | SABR, Heston, **Hull-White, G2++, Cheyette (1F/2F)**, and **SLV leverage** calibration with LM / BFGS / Optax solvers; parameter constraint transforms. Curve bootstrap (sequential, simultaneous, joint `CurveGraph`) with implicit-diff quote Jacobian; survival curves from CDS spreads via the closed-form credit-triangle approximation (*not* a repricing bootstrap — see [3.4](#34-credit-derivatives)); SABR / SVI vol surfaces, **swaption cube, optionlet surface** |
@@ -1494,6 +1494,56 @@ reduction today (engine notes: [Monte Carlo § 8](guide/monte-carlo.md#8-varianc
 - [ ] **Control variates** — e.g. Black-Scholes as the control for Heston / SABR
 - [ ] **Importance sampling** — problem-specific (deep out-of-the-money, barriers)
 - [ ] **Stratified / quasi-MC (Sobol, Halton)** — blocked: `diffrax` does not yet expose quasi-random Brownian increments
+
+### 5.8 Autodiff Greeks Through Numerical Engines
+
+Some Greeks taken by autodiff through the PDE, the CRR tree and Monte Carlo
+are wrong today. Each is diagnosed (autodiff is exact for the function as
+written; the function is not smooth) and measured in
+[Greeks § 6.4](theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences),
+whose self-checks pin the current behaviour so a fix has to update the page.
+Bumping is affected too (bumped re-prices move the same grids, and see the
+same kinks); interim routes are on the
+[Greeks page](theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences).
+
+- [ ] **PDE: hold the grid constant while differentiating** —
+  `uniform_log_spot_grid` builds the grid inside the priced function from
+  spot (detached for autodiff only) and vol (live), so nodes cross the strike
+  as vol moves (volga wrong) and a bumped re-price re-centres the grid
+  (bumped gamma converges to zero). Decided design
+  ([JAX Patterns § 7.3](architecture/jax-patterns.md#73-which-to-use)):
+  `stop_gradient` on every placement input inside the grid builder; pricers
+  accept an explicit grid; finite differences and ladders pass the grid built
+  at the base point. A constant grid measured volga within 0.02%, vega within
+  0.005%, and finite differences that converge to the autodiff value.
+  Blocker: reconcile with
+  the [PDE design note](architecture/pde-design.md#read-off-grid-detachment-and-second-order-greeks-gamma)
+  that detaching vol regresses vega. See
+  [Numerical Pitfalls 7](architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)
+- [ ] **Tree Greeks** — CRR (`binomial_price`) autodiff gamma is exactly
+  zero and delta converges like $1/\sqrt{n}$, because nodes move with spot
+  and vol. Options: a lattice on `stop_gradient(spot)` with an interpolated
+  read-off, a smoothed terminal payoff, or documented bump-only Greeks. Same
+  entry 7
+- [ ] **Audit other meshes sized by a differentiated input** — barrier PDE
+  half-width (∝ model vol), `centred_state_grid` for the short-rate PDEs,
+  Hull-White tree spacing $\Delta x = \sigma\sqrt{3\,\Delta t}$ (bucketed vega)
+- [ ] **`greeks()` second order via `jax.hessian`** — `greeks()` / `greek()`
+  take gamma, vanna and volga as three reverse-over-reverse calls; the risk
+  layer already uses `jax.hessian`. One forward-over-reverse Hessian over
+  spot and vol gives identical values on the closed form, PDE, tree and
+  through `calibrate_sabr`, in one call (PDE warm 5.9 ms against 8.4 ms), and
+  is the mode diffrax supports. See
+  [JAX Patterns § 8](architecture/jax-patterns.md#8-second-derivatives-forward-over-reverse)
+- [ ] **Monte Carlo second-order Greeks** — gamma is exactly zero; vanna and
+  volga raise, because `greeks()` takes second order as reverse over reverse
+  (unsupported by diffrax's default adjoint) and `generate_gbm_paths` saves
+  with `SaveAt(ts=...)` (which needs `DirectAdjoint` even for the documented
+  forward-over-reverse route). Made to run, they come out biased, because a
+  pathwise second derivative misses the payoff kink. Needs forward over
+  reverse with `DirectAdjoint` or an exact GBM sampler (`lax.scan`), plus a
+  smoothed payoff or the likelihood-ratio estimator. See
+  [Numerical Pitfalls 8](architecture/numerical-pitfalls.md#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink)
 
 ---
 

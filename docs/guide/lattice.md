@@ -118,6 +118,26 @@ delta = jax.grad(lambda s: binomial_price(
 ))(spot)
 ```
 
+!!! warning "Autodiff through a CRR tree gives the slope of one linear piece"
+
+    At a fixed number of steps the tree price is piecewise **linear** in spot
+    (each terminal node scales with spot and its payoff has a kink), so
+    `jax.grad` returns the local slope: **gamma is exactly zero**, and delta
+    jumps by about one node's probability whenever a node crosses the strike.
+    The delta error falls only like $1/\sqrt{n}$ and alternates in sign: for a
+    one-year at-the-money call at 20% vol it is −0.019 at 400 steps and +0.007
+    at 3,200, against 6e-5 and 8e-5 for a central difference with a 1-unit
+    bump. Nodes also move with vol, so vega, vanna and volga by autodiff are
+    affected the same way. Bumping is affected too: shrink the bump until the
+    finite difference converges and it lands on the autodiff value. Take tree
+    Greeks with a bump clearly wider than the node spacing $S\sigma\sqrt{T/n}$
+    (about 1 here at 400 steps, where a 1-unit bump still leaves gamma
+    oscillating), knowing it is an average over the kinks rather than a
+    converged derivative, or use the PDE.
+    Measured in [Greeks § 6.4](../theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences);
+    the mechanism and the fix options are
+    [Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input).
+
 ### Implementation Notes
 
 - The backward induction uses `jax.lax.scan` with fixed-shape arrays for JIT compatibility. At each step, `values[j] = disc * (p * values[j+1] + (1-p) * values[j])` is computed over the full array; unused trailing entries are harmless.

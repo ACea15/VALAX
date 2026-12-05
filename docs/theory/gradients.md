@@ -81,7 +81,9 @@ disagree, the program has to be written so its derivative is the one wanted.
 | Problem | Symptom | Fix in VALAX | Owner page |
 | --- | --- | --- | --- |
 | Discontinuous payoff (barrier, digital) | pathwise derivative is zero almost everywhere | sigmoid smoothing of the indicator; likelihood-ratio method planned | [Greeks § 6.3](greeks.md#63-pathwise-method-for-mc-greeks), [Monte Carlo](../guide/monte-carlo.md#when-pathwise-fails-discontinuous-payoffs) |
-| Grid placed on the differentiated input | PDE gamma identically zero (price piecewise-linear between nodes) | build the grid on `stop_gradient(spot)`; only the read-off stays live | [PDE design](../architecture/pde-design.md) |
+| Grid placed on the differentiated input | PDE gamma identically zero (price piecewise-linear between nodes) | build the grid on `stop_gradient(spot)`; only the read-off stays live. Shields autodiff only: a bumped re-price still moves the grid (entry 7 below) | [PDE design](../architecture/pde-design.md) |
+| Mesh or nodes that move with vol or spot (**open**) | PDE volga wrong away from the money; tree gamma zero, vanna and volga wrong; a converged finite difference agrees with autodiff, and both stay wrong under refinement | not yet fixed; planned: the PDE grid as configuration held constant while differentiating (autodiff and bumps), reworked tree Greeks | [Numerical Pitfalls 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input) |
+| Pathwise second derivative of a kinked payoff (**open**) | Monte Carlo gamma zero; vanna and volga raise (diffrax's default adjoint), or run biased with `DirectAdjoint` | not yet fixed: bump a few units with a common key, or smooth the payoff | [Numerical Pitfalls 8](../architecture/numerical-pitfalls.md#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink) |
 | `jnp.where` masking a non-finite branch | NaN gradient although the value is finite | the double-where pattern | [JAX Patterns § 3](../architecture/jax-patterns.md#3-the-double-where-autodiff-safety-pattern) |
 | Numerical guard with a flat region | zero or undefined gradient | guards that stay smooth (`jnp.maximum(x, tiny)`) | [JAX Patterns § 4](../architecture/jax-patterns.md#4-numerical-guards-that-dont-poison-autodiff) |
 | Differentiating through a failed solve | the implicit derivative's linear solve raises inside `jit` / `vmap` | guarded solves (§3.4) | this page |
@@ -91,7 +93,9 @@ break the Greek-consistency invariant
 ([Architecture](../architecture/overview.md#invariants-for-contributors)). It is
 used only where the dropped term is genuinely not part of the derivative
 wanted: a numerical scaffold (grid placement), a solver's starting point (§3.4),
-or a diagnostic computed alongside the value.
+or a diagnostic computed alongside the value. What it does and does not do
+(it shields autodiff, not bumps) is
+[JAX Patterns § 7](../architecture/jax-patterns.md#7-stop_gradient-and-numerical-scaffolds).
 
 ## 3. Through a solve: the implicit function theorem
 
@@ -326,6 +330,103 @@ Neither survives a non-converged solve (§3.4).
 **Finite differences** appear only in tests, as a third, independent check
 (autodiff vs bump-and-reprice to `rtol ≈ 1e-4`), never as a production
 fallback.
+
+**Seeing it.** A 2Y-into-5Y Bermudan payer, priced by PDE under a Hull–White
+model bootstrapped per trade on its three co-terminal swaptions, on a market
+calibrated from curve quotes (OIS and 3M swaps) and swaption-cube vols: the
+full chain of the [diagram in § 5](#5-a-chain-of-solves-the-adjoint-sweep).
+The top panel is the trade's quote risk by both routes, per quote, for the
+largest twenty of the 42 quotes: bars for the explicit sweep, markers for
+autodiff through every solve. The middle panel is their absolute difference on
+a log scale, at the level of solver tolerance. The bottom panel is the vega
+profile: the sensitivity to each co-terminal's target price, read off the same
+sweep through zero-valued target shifts
+([Calibration Chains § I.10](calibration-chains.md#i10-per-trade-model-levels-and-the-vega-profile)).
+Here the first co-terminal carries most of the exposure (about 0.96 per unit
+of its price), the two later ones about a quarter each.
+
+```python exec="on" html="on" source="tabbed-right" title="quote_risk_routes_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, TEAL, cached, render
+
+
+@cached
+def quote_risk_two_routes():
+    import jax.numpy as jnp
+
+    import valax
+    from valax.calibration import (calibrate_market, calibrate_model, coterminal_swaptions,
+                                   positive, swaption_basket_node)
+    from valax.calibration.chain import CalibrationChain
+    from valax.greeks.quote_risk import quote_risk_adjoint, quote_risk_autodiff, reconcile_quote_risk
+    from valax.instruments.rates import BermudanSwaption
+    from valax.market import (QuoteSet, RatesVolSpec, RatesWorldSpec, SeedRegistry,
+                              default_config, rates_vol_snapshot)
+    from valax.models.hull_white import HullWhiteModel
+    from valax.pricing.pde.config import PDEConfig
+
+    vol_spec = RatesVolSpec(expiry_years=(1, 2, 5), tenor_years=(2, 5), cap_years=(1,))
+    snap, world = rates_vol_snapshot(
+        SeedRegistry(master_seed=7, library_version=valax.__version__), default_config(),
+        RatesWorldSpec(pillar_years=(1, 2, 3, 5, 7, 10)), vol_spec, bp_noise=0.5, vol_bp_noise=0.5)
+    chain = CalibrationChain(nodes=snap.chain.nodes[:2])               # curves -> cube
+    quotes = snap.quotes.select(chain.quote_keys)
+
+    ref = int(world.rates.reference_date)
+    trade = BermudanSwaption(
+        exercise_dates=jnp.array([ref + 365 * k for k in (2, 3, 4)], jnp.int32),
+        fixed_dates=jnp.array([ref + 365 * k for k in range(3, 8)], jnp.int32),
+        strike=jnp.asarray(0.03), notional=jnp.asarray(1.0), day_count=world.rates.day_count,
+        discount_id=world.discount_id, forward_id=world.forward_id)
+    basket = coterminal_swaptions(trade)
+    targets = tuple(f"HW.TARGET.{i}" for i in range(len(basket)))
+    hw = swaption_basket_node(
+        "hw", template=HullWhiteModel(mean_reversion=jnp.asarray(0.03), volatility=jnp.asarray(0.008)),
+        basket=basket, cube_id=vol_spec.cube_id, transforms={"volatility": positive()},
+        fixed_fields={"mean_reversion": "HW.MEAN_REVERSION"}, target_keys=targets,
+        mode="coterminal_bootstrap")
+    fixed = snap.fixed.merge(QuoteSet.from_dict({"HW.MEAN_REVERSION": 0.03, **{k: 0.0 for k in targets}}))
+
+    calibrated = calibrate_market(chain, quotes, fixed, strict=True)
+    fit = calibrate_model(hw, quotes, calibrated.market, fixed, strict=True)
+    pde = PDEConfig(n_spot=100, n_time=60)
+    adjoint = quote_risk_adjoint(trade, None, calibrated, model_result=fit, method="pde", config=pde)
+    autodiff = quote_risk_autodiff(trade, None, chain, quotes, fixed, model_node=hw,
+                                   method="pde", config=pde)
+    keys = list(adjoint.quotes.keys())
+    return dict(keys=keys, adjoint=jnp.array([adjoint.quotes[k] for k in keys]),
+                autodiff=jnp.array([autodiff.quotes[k] for k in keys]),
+                profile=jnp.array([adjoint.fixed[k] for k in targets]),
+                agree=reconcile_quote_risk(adjoint, autodiff, rtol=1e-6, atol=1e-10).ok)
+
+
+d = quote_risk_two_routes()
+adj, auto = d["adjoint"], d["autodiff"]
+# Self-check: the two independent routes agree to solver tolerance on every quote.
+assert d["agree"] and np.abs(adj - auto).max() < 1e-8 * np.abs(adj).max()
+
+top = np.argsort(-np.abs(adj))[:20]
+labels = [d["keys"][i].removeprefix("USD.") for i in top]
+per_bp = 1e-4 * 1e6                                    # per 1 bp of quote, per 1M notional
+fig = make_subplots(rows=2, cols=2, row_heights=[0.65, 0.35], column_widths=[0.76, 0.24],
+                    vertical_spacing=0.06, horizontal_spacing=0.08,
+                    specs=[[{}, {"rowspan": 2}], [{}, None]],
+                    subplot_titles=["quote risk (PV per +1 bp of quote, 1M notional)",
+                                    "vega profile ∂V/∂T_k", "|adjoint − autodiff|"])
+fig.add_bar(x=labels, y=per_bp * adj[top], name="adjoint sweep", marker_color=BLUE, row=1, col=1)
+fig.add_scatter(x=labels, y=per_bp * auto[top], mode="markers", name="autodiff through the solves",
+                marker=dict(color=ACCENT, size=9, symbol="diamond"), row=1, col=1)
+fig.add_scatter(x=labels, y=np.maximum(np.abs(adj - auto)[top], 1e-18), mode="markers",
+                marker=dict(color=TEAL, size=7), showlegend=False, row=2, col=1)
+fig.add_bar(x=[f"co-term. {i + 1}" for i in range(len(d["profile"]))], y=d["profile"],
+            marker_color=ACCENT, showlegend=False, row=1, col=2)
+fig.update_yaxes(type="log", exponentformat="power", row=2, col=1)
+fig.update_xaxes(showticklabels=False, row=1, col=1)            # same quotes, labelled below
+fig.update_xaxes(tickangle=-45, row=2, col=1)
+fig.update_layout(legend=dict(orientation="h", y=1.1))
+print(render(fig, height=640))
+```
 
 ## 7. Specialisations
 

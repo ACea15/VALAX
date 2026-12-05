@@ -16,6 +16,138 @@ Greeks measure the sensitivity of an option's price to changes in inputs:
 | Vanna | $\frac{\partial^2 V}{\partial S \,\partial \sigma}$ | Cross-sensitivity of delta to vol |
 | Volga | $\frac{\partial^2 V}{\partial \sigma^2}$ | Sensitivity of vega to vol |
 
+**Seeing it: the classical Greek curves.** Six Greeks of a Black-Scholes call
+(strike 100, 20% vol, 3% rate) at three expiries, each computed by autodiff
+through `black_scholes_price` (lines), with central finite differences at
+sparse points for the six-month option (markers). The dropdown switches the
+x-axis between **spot** (strike fixed at 100) and **strike** (spot fixed at
+100). The shapes to know:
+
+- **Gamma and vega peak near the money** and narrow as expiry approaches:
+  short-dated options concentrate their convexity in a narrow band of spots,
+  long-dated ones spread it out and carry more vega.
+- **Vanna changes sign** across the money. It is the change of delta per vol
+  point: raising vol pushes an out-of-the-money call's delta up and an
+  in-the-money call's delta down, towards one half.
+- **Volga is near zero at the money and positive in the wings,** which is why
+  a smile prices wing options above flat vol: their vega grows when vol rises.
+- **Theta is most negative near the money and sharpens near expiry,** the cost
+  of carrying the gamma.
+
+Every curve is also checked against the closed-form Greeks to $10^{-8}$; the
+finite differences agree to the accuracy their bump allows (§6.2).
+
+```python exec="on" html="on" source="tabbed-right" title="greek_atlas_plot.py"
+import numpy as np
+from plotly.subplots import make_subplots
+from _figures import ACCENT, BLUE, TEAL, cached, render
+
+GREEKS = ("delta", "gamma", "vega", "theta", "vanna", "volga")
+EXPIRIES = (1 / 12, 0.5, 2.0)
+
+
+@cached
+def greek_atlas(expiries):
+    import jax
+    import jax.numpy as jnp
+    from jax.scipy.stats import norm
+
+    from valax.instruments.options import EuropeanOption
+    from valax.pricing.analytic.black_scholes import black_scholes_price
+
+    r, q, vol0 = 0.03, 0.0, 0.2
+
+    def price(S, K, sigma, T):
+        option = EuropeanOption(strike=K, expiry=T, is_call=True)
+        return black_scholes_price(option, S, sigma, jnp.asarray(r), jnp.asarray(q))
+
+    d_S, d_v = jax.grad(price, 0), jax.grad(price, 2)
+    autodiff = {                                  # each (S, K, sigma, T) -> Greek
+        "delta": d_S, "gamma": jax.grad(d_S, 0), "vega": d_v,
+        "theta": lambda S, K, s, T: -jax.grad(price, 3)(S, K, s, T),   # ∂V/∂t = −∂V/∂T
+        "vanna": jax.grad(d_S, 2), "volga": jax.grad(d_v, 2),
+    }
+
+    def closed_form(S, K, s, T):                  # textbook formulas, independent of autodiff
+        d1 = (jnp.log(S / K) + (r - q + s ** 2 / 2) * T) / (s * jnp.sqrt(T))
+        d2, pdf = d1 - s * jnp.sqrt(T), norm.pdf(d1)
+        vega = S * jnp.exp(-q * T) * pdf * jnp.sqrt(T)
+        return {"delta": jnp.exp(-q * T) * norm.cdf(d1),
+                "gamma": jnp.exp(-q * T) * pdf / (S * s * jnp.sqrt(T)), "vega": vega,
+                "theta": -S * jnp.exp(-q * T) * pdf * s / (2 * jnp.sqrt(T))
+                         - r * K * jnp.exp(-r * T) * norm.cdf(d2)
+                         + q * S * jnp.exp(-q * T) * norm.cdf(d1),
+                "vanna": -jnp.exp(-q * T) * pdf * d2 / s, "volga": vega * d1 * d2 / s}
+
+    def finite_difference(S, K, s, T, h_S=0.01, h_v=1e-3):
+        V = lambda S_, s_: price(S_, K, s_, T)
+        return {"delta": (V(S + h_S, s) - V(S - h_S, s)) / (2 * h_S),
+                "gamma": (V(S + h_S, s) - 2 * V(S, s) + V(S - h_S, s)) / h_S ** 2,
+                "vega": (V(S, s + h_v) - V(S, s - h_v)) / (2 * h_v),
+                "theta": -(price(S, K, s, T + 1e-4) - price(S, K, s, T - 1e-4)) / 2e-4,
+                "vanna": (V(S + h_S, s + h_v) - V(S + h_S, s - h_v) - V(S - h_S, s + h_v)
+                          + V(S - h_S, s - h_v)) / (4 * h_S * h_v),
+                "volga": (V(S, s + h_v) - 2 * V(S, s) + V(S, s - h_v)) / h_v ** 2}
+
+    x = jnp.linspace(60.0, 150.0, 181)
+    x_fd = jnp.linspace(60.0, 150.0, 19)
+    hundred, vol = jnp.asarray(100.0), jnp.asarray(vol0)
+    out = {"x": x, "x_fd": x_fd}
+    for axis in ("spot", "strike"):
+        args = (lambda v, T: (v, hundred, vol, jnp.asarray(T))) if axis == "spot" else \
+               (lambda v, T: (hundred, v, vol, jnp.asarray(T)))
+        for g in GREEKS:
+            out[axis, g] = jnp.stack([jax.vmap(lambda v: autodiff[g](*args(v, T)))(x) for T in expiries])
+            out[axis, g, "exact"] = jnp.stack([jax.vmap(lambda v: closed_form(*args(v, T))[g])(x)
+                                               for T in expiries])
+            out[axis, g, "fd"] = jax.vmap(lambda v: finite_difference(*args(v, 0.5))[g])(x_fd)
+    return out
+
+
+d = greek_atlas(EXPIRIES)
+# Self-checks: autodiff equals the closed forms; finite differences agree to their bump.
+for axis in ("spot", "strike"):
+    for g in GREEKS:
+        exact = d[axis, g, "exact"]
+        assert np.allclose(d[axis, g], exact, rtol=1e-8, atol=1e-10), (axis, g)
+        ref = np.interp(d["x_fd"], d["x"], exact[1])
+        assert np.allclose(d[axis, g, "fd"], ref, rtol=1e-3, atol=1e-3 * np.abs(exact[1]).max()), (axis, g)
+
+colors = (ACCENT, BLUE, TEAL)
+fig = make_subplots(rows=2, cols=3, horizontal_spacing=0.07, vertical_spacing=0.2, subplot_titles=GREEKS)
+traces = []                                       # (axis-key, kind) per trace, for the dropdown
+for k, g in enumerate(GREEKS):
+    row, col = 1 + k // 3, 1 + k % 3
+    for i, T in enumerate(EXPIRIES):
+        label = f"{T * 12:.0f}M" if T < 1 else f"{T:g}Y"
+        fig.add_scatter(x=d["x"], y=d["spot", g][i], name=f"T = {label} (autodiff)", legendgroup=label,
+                        showlegend=(k == 0), line=dict(color=colors[i], width=2), row=row, col=col)
+        traces.append((g, i))
+    fig.add_scatter(x=d["x_fd"], y=d["spot", g, "fd"], mode="markers", name="finite difference (6M)",
+                    legendgroup="fd", showlegend=(k == 0),
+                    marker=dict(color="white", size=6, symbol="circle-open"), row=row, col=col)
+    traces.append((g, "fd"))
+
+
+def view(axis):
+    ys = [d[axis, g][i] if i != "fd" else d[axis, g, "fd"] for g, i in traces]
+    xs = [d["x"] if i != "fd" else d["x_fd"] for g, i in traces]
+    titles = {f"xaxis{'' if k == 0 else k + 1}.title.text": axis for k in range(6)}
+    return [{"x": [list(map(float, v)) for v in xs], "y": [list(map(float, v)) for v in ys]}, titles]
+
+
+for k in range(6):
+    fig.layout[f"xaxis{'' if k == 0 else k + 1}"].title.text = "spot"
+fig.update_layout(
+    legend=dict(orientation="h", y=-0.12),
+    updatemenus=[dict(type="buttons", direction="right", x=0.0, xanchor="left", y=1.16, yanchor="top",
+                      bgcolor="#d5d8e0", font=dict(color="#122a4f"),
+                      buttons=[dict(label="vs spot", method="update", args=view("spot")),
+                               dict(label="vs strike", method="update", args=view("strike"))])],
+    margin=dict(t=90))
+print(render(fig, height=620))
+```
+
 ### 6.2 Automatic Differentiation
 
 Traditional libraries (QuantLib, etc.) compute Greeks via **finite differences** (bump-and-reprice):
@@ -25,6 +157,58 @@ $$
 $$
 
 This requires choosing $h$ (too large = truncation error; too small = floating-point cancellation), computing the price twice per Greek, and scales linearly with the number of risk factors.
+
+**Seeing it: there is no good bump size, only a least bad one.** The error of a central-difference delta and gamma of an at-the-money one-year call, against the closed form, as the bump $h$ shrinks from 10 to $10^{-7}$ (in float64). Large bumps carry truncation error, falling like $h^2$; small bumps lose digits to cancellation, growing like $\varepsilon / h$ for delta and $\varepsilon / h^2$ for gamma, so each Greek has a different best $h$ (here about $2\times10^{-4}$ for delta and $3\times10^{-3}$ for gamma) and even there keeps only part of the available precision: about 11 significant digits for delta and 8 for gamma, against about 15 for autodiff. The autodiff value of the same Greek is a flat line at round-off, with no step to choose.
+
+```python exec="on" html="on" source="tabbed-right" title="bump_size_plot.py"
+import numpy as np
+import plotly.graph_objects as go
+from _figures import ACCENT, BLUE, cached, render
+
+
+@cached
+def bump_errors():
+    import jax
+    import jax.numpy as jnp
+    from jax.scipy.stats import norm
+
+    from valax.instruments.options import EuropeanOption
+    from valax.pricing.analytic.black_scholes import black_scholes_price
+
+    S, vol, r, T = jnp.asarray(100.0), jnp.asarray(0.2), jnp.asarray(0.03), jnp.asarray(1.0)
+    option = EuropeanOption(strike=jnp.asarray(100.0), expiry=T, is_call=True)
+    V = lambda s: black_scholes_price(option, s, vol, r, jnp.asarray(0.0))
+
+    d1 = (jnp.log(S / 100.0) + (r + vol ** 2 / 2) * T) / (vol * jnp.sqrt(T))
+    exact = {"delta": norm.cdf(d1), "gamma": norm.pdf(d1) / (S * vol * jnp.sqrt(T))}
+    h = jnp.logspace(1, -7, 49)
+    fd = {"delta": jax.vmap(lambda h: (V(S + h) - V(S - h)) / (2 * h))(h),
+          "gamma": jax.vmap(lambda h: (V(S + h) - 2 * V(S) + V(S - h)) / h ** 2)(h)}
+    ad = {"delta": jax.grad(V)(S), "gamma": jax.grad(jax.grad(V))(S)}
+    return dict(h=h, **{f"fd_{g}": jnp.abs(fd[g] / exact[g] - 1) for g in exact},
+                **{f"ad_{g}": jnp.abs(ad[g] / exact[g] - 1) for g in exact})
+
+
+d = bump_errors()
+floor = 1e-17                                        # plot exact zeros at the floor
+best = {g: d[f"fd_{g}"].min() for g in ("delta", "gamma")}
+# Self-checks: the V shape exists; autodiff beats the best bump by orders of magnitude.
+for g in ("delta", "gamma"):
+    e = d[f"fd_{g}"]
+    assert e[0] > 100 * best[g] and e[-1] > 100 * best[g], g
+    assert d[f"ad_{g}"] < 1e-13 and d[f"ad_{g}"] < best[g] / 100, g
+
+fig = go.Figure()
+for g, color in (("delta", BLUE), ("gamma", ACCENT)):
+    fig.add_scatter(x=d["h"], y=np.maximum(d[f"fd_{g}"], floor), mode="lines+markers",
+                    name=f"finite-difference {g}", line=dict(color=color, width=2), marker=dict(size=5))
+    fig.add_scatter(x=[d["h"].min(), d["h"].max()], y=[max(d[f"ad_{g}"], floor)] * 2,
+                    name=f"autodiff {g}", line=dict(color=color, dash="dash", width=2))
+fig.update_xaxes(type="log", autorange="reversed", title_text="bump size h (spot units)", exponentformat="power")
+fig.update_yaxes(type="log", title_text="relative error vs closed form", exponentformat="power")
+fig.update_layout(legend=dict(x=0.02, y=0.3))
+print(render(fig, height=430))
+```
 
 VALAX uses **automatic differentiation** (*autodiff*) via `jax.grad`, which computes exact derivatives (to floating-point round-off) by applying the chain rule through the computational graph of the pricing function. Reverse mode returns every first-order Greek in one backward pass, at about 2–4× the cost of the price, against $2N$ prices for $N$ Greeks by central differences; higher-order Greeks are nested derivatives (`jax.grad(jax.grad(price_fn))` is gamma). How the derivative crosses each part of a computation — explicit code, a solve (the implicit function theorem), Monte Carlo and PDE time stepping, a chain of calibrations — is the subject of [Gradients: How Sensitivities Flow](gradients.md).
 
@@ -66,73 +250,189 @@ This is the **pathwise (infinitesimal perturbation analysis)** estimator. It wor
 - The payoff $g$ is differentiable w.r.t. $S_T$ (or smoothed to be so)
 - The path $S_T(\theta)$ is differentiable w.r.t. the parameter $\theta$
 
-**Seeing it: three engines, one Greek that breaks.** The figure takes delta and gamma of a one-year call by autodiff through three engines: the closed form, the Crank–Nicolson PDE and Monte Carlo (50,000 paths, one fixed key), with central finite differences on the closed form as markers. Delta agrees across all three. Gamma agrees for the closed form and the PDE, but the Monte Carlo pathwise gamma is **identically zero**: the call payoff $\max(S_T - K, 0)$ is piecewise linear in $S_T$, so its second derivative vanishes on every path, and the mass that gamma measures sits on the kink, which no path lands on exactly. A finite difference on the same Monte Carlo price with the same key does recover gamma, because a bump moves paths *across* the kink; so does smoothing the payoff. The general rule is in [Gradients § 2](gradients.md#2-where-plain-autodiff-breaks).
+**Where pathwise breaks for a vanilla.** Even a plain call shows the limit: its payoff $\max(S_T - K, 0)$ is piecewise linear in $S_T$, so the pathwise *gamma* is identically zero on every path, and the mass that gamma measures sits on the kink, which no path lands on exactly. A finite difference on the same Monte Carlo price with the same key does recover gamma, because a bump moves paths *across* the kink; so does smoothing the payoff. §6.4 measures this next to the other engines; the general rule is in [Gradients § 2](gradients.md#2-where-plain-autodiff-breaks).
 
-```python exec="on" html="on" source="tabbed-right" title="greeks_engines_plot.py"
+**When pathwise fails:** Discontinuous payoffs (digital options, barrier knock-in/out). The derivative of an indicator function is zero almost everywhere and infinite at the barrier — the estimator has zero variance but is biased (always returns zero). VALAX addresses this via smooth sigmoid approximations to barriers in `valax/pricing/mc/payoffs.py`. The alternative **likelihood ratio method** differentiates the probability density instead of the payoff, but is not yet implemented.
+
+### 6.4 Greeks Across Engines: Autodiff and Finite Differences
+
+The same Greek can be taken from any engine, by autodiff or by bumping, and the
+two methods fail in different places. The figure prices a one-year call
+(strike 100, 20% vol, 3% rate) at 13 spots from 70 to 130 with four engines
+— the closed form, the Crank–Nicolson PDE (300 × 200), the CRR tree (400
+steps) and Monte Carlo (50,000 paths, one fixed key) — and takes five Greeks
+from each by autodiff and by central differences (bumps of 1 in spot and 1 vol
+point). Each cell is the worst error over the 13 spots, scaled by the largest
+value of that Greek, against the closed-form Greeks.
+
+- **Closed form: autodiff is exact** (errors around $10^{-15}$); bumping costs
+  three to four digits even at a sensible bump (§6.2).
+- **PDE: autodiff is right for four Greeks and wrong for one.** Delta and
+  gamma are within $10^{-4}$, because the read-off is a smooth interpolant on
+  a grid detached from spot ([PDE design](../architecture/pde-design.md)); vega
+  and vanna within 1%. **Volga by autodiff is wrong away from the money** (94%
+  worst case) and does not improve with a finer grid, while bumping vol on the
+  same PDE price gives it to 4%. The cause is the tree's, in vol instead of
+  spot: the grid width scales with vol, so nodes slide past the strike as vol
+  moves and the price is wiggly on that scale. Autodiff differentiates the
+  wiggle exactly. The 1-point bump only averages over it: a bumped re-price
+  rebuilds the grid too, so shrinking the bump until the finite difference
+  converges lands on the autodiff value, not the true one. Diagnosed in
+  [Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)
+  (open), with a warning on the [PDE guide](../guide/pde.md#4-greeks-via-autodiff).
+- **Tree: autodiff fails for every Greek that moves a node across the
+  strike.** At a fixed number of steps the tree price is piecewise *linear* in
+  spot: each terminal node scales with spot and its payoff has a kink, so
+  autodiff returns the slope of the local piece. Gamma is exactly zero, delta
+  jumps by about one node's probability each time a node crosses the strike,
+  and vanna, the vol-derivative of that delta, is wrong by more than 100%. The nodes also move with vol, so vega and volga carry
+  the same kind of error. The bottom panel shows the delta error falling only
+  like $1/\sqrt{n}$ and changing sign, while a bump wider than the node
+  spacing averages over the kinks and converges like $1/n$, until it reaches
+  the bump's own truncation error (about $6\times10^{-5}$ for a 1-unit
+  bump, beyond 800 steps). With a 1-unit bump
+  (about one node spacing at 400 steps) even the bumped gamma and volga still
+  oscillate.
+- **Monte Carlo: pathwise gamma is zero, and vanna and volga cannot be taken
+    by autodiff at all.** Gamma vanishes for the reason in §6.3. The
+    second-order vol Greeks raise: `greeks()` takes them as reverse over
+    reverse, which diffrax's default adjoint does not support, and the
+    forward-over-reverse route diffrax documents needs its `DirectAdjoint`
+    because the path generator saves every time step. Switching the adjoint
+    would make them run but not make them
+    right: a pathwise *second* derivative of the kinked payoff drops the mass of
+    paths crossing the strike, so vanna and volga come out biased rather than
+    zero (in a test with diffrax's `DirectAdjoint`, volga −9.7 against an exact
+    2.4); smoothing the payoff kink restores them
+    ([Numerical Pitfalls entry 8](../architecture/numerical-pitfalls.md#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink),
+    open). Delta and vega by autodiff, and every Greek by bumping with a common
+    key and a 1-unit / 1-point bump, are right to Monte Carlo accuracy
+    (0.5–5%); a bumped gamma does not converge as the bump shrinks, and is
+    zero from $h = 10^{-3}$ down, like the pathwise one.
+
+The working rule: autodiff for the closed form and for PDE delta, gamma, vega
+and vanna. For PDE volga, until the grid is held constant (entry 7), neither
+autodiff nor a converged bump is right; a 1-point vol bump is within about 1%
+here, but as an average over node crossings, not a derivative. Bump a tree by
+clearly more than one node spacing, which is an average of the same kind; for
+Monte Carlo, take gamma, vanna and volga by bumping a few units or smooth the
+payoff. Whichever route, check it against a convergence study of the finite
+difference (the classification in
+[Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)).
+
+```python exec="on" html="on" source="tabbed-right" title="greeks_across_engines_plot.py"
 import numpy as np
 from plotly.subplots import make_subplots
-from _figures import ACCENT, BLUE, TEAL, cached, n, render
+from _figures import ACCENT, BLUE, cached, n, render
+
+ENGINES = ("closed form", "PDE", "tree", "Monte Carlo")
+GREEKS = ("delta", "gamma", "vega", "vanna", "volga")
 
 
 @cached
-def greeks_by_engine(n_paths):
+def greeks_across_engines(n_paths):
     import jax
     import jax.numpy as jnp
+    from jax.scipy.stats import norm
 
     from valax.instruments.options import EuropeanOption
     from valax.models import BlackScholesModel
     from valax.pricing.analytic.black_scholes import black_scholes_price
+    from valax.pricing.lattice.binomial import BinomialConfig, binomial_price
     from valax.pricing.mc.engine import MCConfig, mc_price
     from valax.pricing.pde.config import PDEConfig
     from valax.pricing.pde.solvers import pde_price
 
-    vol, r, q = jnp.array(0.25), jnp.array(0.06), jnp.array(0.0)
-    option = EuropeanOption(strike=jnp.array(100.0), expiry=jnp.array(1.0), is_call=True)
-    model = BlackScholesModel(vol=vol, rate=r, dividend=q)
-    engines = {
-        "closed form": lambda s: black_scholes_price(option, s, vol, r, q),
-        "PDE": lambda s: pde_price(option, s, vol, r, q, PDEConfig(n_spot=300, n_time=200)),
-        "Monte Carlo": lambda s: mc_price(option, s, model, MCConfig(n_paths=n_paths, n_steps=50),
-                                          jax.random.PRNGKey(0)),
+    r, q, T = jnp.asarray(0.03), jnp.asarray(0.0), jnp.asarray(1.0)
+    option = EuropeanOption(strike=jnp.asarray(100.0), expiry=T, is_call=True)
+    engines = {                                            # each (spot, vol) -> price
+        "closed form": lambda S, v: black_scholes_price(option, S, v, r, q),
+        "PDE": lambda S, v: pde_price(option, S, v, r, q, PDEConfig(n_spot=300, n_time=200)),
+        "tree": lambda S, v: binomial_price(option, S, v, r, q, BinomialConfig(n_steps=400)),
+        "Monte Carlo": lambda S, v: mc_price(option, S, BlackScholesModel(vol=v, rate=r, dividend=q),
+                                             MCConfig(n_paths=n_paths, n_steps=50), jax.random.PRNGKey(0)),
     }
-    spots = jnp.linspace(60.0, 150.0, 19)
-    out = dict(spots=spots)
+
+    def autodiff(f):
+        d_S, d_v = jax.grad(f, 0), jax.grad(f, 1)
+        return {"delta": d_S, "gamma": jax.grad(d_S, 0), "vega": d_v,
+                "vanna": jax.grad(d_S, 1), "volga": jax.grad(d_v, 1)}
+
+    def bumped(f, hS=1.0, hv=0.01):
+        return {"delta": lambda S, v: (f(S + hS, v) - f(S - hS, v)) / (2 * hS),
+                "gamma": lambda S, v: (f(S + hS, v) - 2 * f(S, v) + f(S - hS, v)) / hS ** 2,
+                "vega": lambda S, v: (f(S, v + hv) - f(S, v - hv)) / (2 * hv),
+                "vanna": lambda S, v: (f(S + hS, v + hv) - f(S + hS, v - hv)
+                                       - f(S - hS, v + hv) + f(S - hS, v - hv)) / (4 * hS * hv),
+                "volga": lambda S, v: (f(S, v + hv) - 2 * f(S, v) + f(S, v - hv)) / hv ** 2}
+
+    def exact(S, v):
+        d1 = (jnp.log(S / 100.0) + (r + v ** 2 / 2) * T) / (v * jnp.sqrt(T))
+        d2, pdf = d1 - v * jnp.sqrt(T), norm.pdf(d1)
+        vega = S * pdf * jnp.sqrt(T)
+        return {"delta": norm.cdf(d1), "gamma": pdf / (S * v * jnp.sqrt(T)), "vega": vega,
+                "vanna": -pdf * d2 / v, "volga": vega * d1 * d2 / v}
+
+    spots, vol = jnp.linspace(70.0, 130.0, 13), jnp.asarray(0.2)
+    ref = {g: jax.vmap(lambda S: exact(S, vol)[g])(spots) for g in GREEKS}
+    error = lambda x, g: float(jnp.max(jnp.abs(x - ref[g])) / jnp.max(jnp.abs(ref[g])))
+    out = {"ad": {}, "fd": {}}
     for name, f in engines.items():
-        out[name] = dict(delta=jax.vmap(jax.grad(f))(spots),
-                         gamma=jax.vmap(jax.grad(jax.grad(f)))(spots))
-    h, f_cf, f_mc = 0.5, engines["closed form"], engines["Monte Carlo"]
-    fd_gamma = lambda f: jax.vmap(lambda s: (f(s + h) - 2 * f(s) + f(s - h)) / h ** 2)(spots)
-    out["fd"] = dict(delta=jax.vmap(lambda s: (f_cf(s + 1e-3) - f_cf(s - 1e-3)) / 2e-3)(spots),
-                     gamma=fd_gamma(f_cf))
-    out["mc_fd_gamma"] = fd_gamma(f_mc)
+        for method, greeks in (("ad", autodiff(f)), ("fd", bumped(f))):
+            for g in GREEKS:
+                try:
+                    out[method][name, g] = error(jax.vmap(lambda S: greeks[g](S, vol))(spots), g)
+                except (ValueError, TypeError) as e:   # not differentiable this way: record it
+                    out[method][name, g] = type(e).__name__
+
+    # Delta of the tree as the step count grows: autodiff vs a 1-unit bump.
+    S0 = jnp.asarray(100.0)
+    steps = [25 * 2 ** k for k in range(8)]
+    true_delta = exact(S0, vol)["delta"]
+    tree = lambda m: (lambda S: binomial_price(option, S, vol, r, q, BinomialConfig(n_steps=m)))
+    out["steps"] = steps
+    out["tree_ad"] = [float(jax.grad(tree(m))(S0) - true_delta) for m in steps]
+    out["tree_fd"] = [float((tree(m)(S0 + 1.0) - tree(m)(S0 - 1.0)) / 2 - true_delta) for m in steps]
     return out
 
 
-d = greeks_by_engine(n(50_000, 10_000))
-cf, pde, mc = d["closed form"], d["PDE"], d["Monte Carlo"]
-# Self-checks: autodiff = FD on the closed form; the PDE matches; MC pathwise gamma is
-# exactly zero while an FD on the same MC price is not.
-assert np.allclose(cf["delta"], d["fd"]["delta"], rtol=1e-4)
-assert np.allclose(cf["gamma"], d["fd"]["gamma"], rtol=1e-3, atol=1e-6)
-assert np.abs(pde["gamma"] - cf["gamma"]).max() < 1e-3
-assert np.abs(mc["gamma"]).max() == 0.0 and d["mc_fd_gamma"].max() > 0.01
+d = greeks_across_engines(n(50_000, 10_000))
+ad, fd = d["ad"], d["fd"]
+# Self-checks: each claim in the text. The PDE-volga check pins a known defect: when it
+# is fixed this assertion fails, and the text (and the PDE guide's warning) must change.
+assert all(ad["closed form", g] < 1e-10 for g in GREEKS)
+assert ad["PDE", "delta"] < 1e-3 and ad["PDE", "gamma"] < 1e-3
+assert ad["PDE", "vega"] < 2e-2 and ad["PDE", "vanna"] < 2e-2
+assert ad["PDE", "volga"] > 0.5 and fd["PDE", "volga"] < 0.1
+assert ad["tree", "gamma"] == 1.0 and ad["tree", "vanna"] > 0.5 and ad["Monte Carlo", "gamma"] == 1.0
+assert isinstance(ad["Monte Carlo", "vanna"], str) and isinstance(ad["Monte Carlo", "volga"], str)
+assert abs(d["tree_ad"][-1]) > 10 * abs(d["tree_fd"][-1])
 
-S = d["spots"]
-fig = make_subplots(rows=1, cols=2, horizontal_spacing=0.08, subplot_titles=["delta", "gamma"])
-for col, greek in ((1, "delta"), (2, "gamma")):
-    for name, color, dash in (("closed form", "white", "solid"), ("PDE", BLUE, "dash"),
-                              ("Monte Carlo", ACCENT, "dot")):
-        fig.add_scatter(x=S, y=d[name][greek], name=f"{name} (autodiff)", showlegend=(col == 1),
-                        legendgroup=name, line=dict(color=color, width=2.2, dash=dash), row=1, col=col)
-    fig.add_scatter(x=S, y=d["fd"][greek], mode="markers", name="finite difference",
-                    marker=dict(color="white", size=6, symbol="circle-open"),
-                    showlegend=(col == 1), legendgroup="fd", row=1, col=col)
-fig.add_scatter(x=S, y=d["mc_fd_gamma"], mode="markers", name="Monte Carlo FD gamma",
-                marker=dict(color=TEAL, size=7, symbol="x"), row=1, col=2)
-for col in (1, 2):
-    fig.update_xaxes(title_text="spot", row=1, col=col)
-fig.update_layout(legend=dict(orientation="h", y=1.28), margin=dict(t=90))
-print(render(fig, height=460))
+fig = make_subplots(rows=2, cols=2, row_heights=[0.55, 0.45], vertical_spacing=0.16,
+                    horizontal_spacing=0.1, specs=[[{}, {}], [{"colspan": 2}, None]],
+                    subplot_titles=["autodiff", "finite difference (bump 1 in spot, 1 vol pt)",
+                                    "tree delta error vs steps (spot 100)"])
+for col, table in ((1, ad), (2, fd)):
+    z = [[np.log10(max(table[e, g], 1e-16)) if not isinstance(table[e, g], str) else None
+          for g in GREEKS] for e in ENGINES]
+    text = [[("fails" if isinstance(table[e, g], str) else f"{table[e, g]:.0e}") for g in GREEKS]
+            for e in ENGINES]
+    fig.add_heatmap(z=z, x=list(GREEKS), y=list(ENGINES), text=text, texttemplate="%{text}",
+                    colorscale="RdYlGn_r", zmin=-12, zmax=0, showscale=(col == 2),
+                    colorbar=dict(title="log10 error", len=0.5, y=0.78),
+                    hovertemplate="%{y} · %{x}<br>error %{text}<extra></extra>", row=1, col=col)
+    fig.update_yaxes(autorange="reversed", showticklabels=(col == 1), row=1, col=col)
+steps = np.array(d["steps"], dtype=float)
+fig.add_scatter(x=steps, y=np.abs(d["tree_ad"]), mode="lines+markers", name="autodiff",
+                line=dict(color=ACCENT, width=2), row=2, col=1)
+fig.add_scatter(x=steps, y=np.abs(d["tree_fd"]), mode="lines+markers", name="bump 1",
+                line=dict(color=BLUE, width=2), row=2, col=1)
+fig.add_scatter(x=steps, y=abs(d["tree_ad"][1]) * np.sqrt(steps[1] / steps), name="∝ 1/√n",
+                line=dict(color="white", dash="dash", width=1), row=2, col=1)
+fig.add_scatter(x=steps, y=abs(d["tree_fd"][1]) * steps[1] / steps, name="∝ 1/n",
+                line=dict(color="white", dash="dot", width=1), row=2, col=1)
+fig.update_xaxes(type="log", title_text="tree steps n", row=2, col=1)
+fig.update_yaxes(type="log", title_text="|delta error|", exponentformat="power", row=2, col=1)
+fig.update_layout(legend=dict(x=0.82, y=0.38), margin=dict(t=50))
+print(render(fig, height=720))
 ```
-
-**When pathwise fails:** Discontinuous payoffs (digital options, barrier knock-in/out). The derivative of an indicator function is zero almost everywhere and infinite at the barrier — the estimator has zero variance but is biased (always returns zero). VALAX addresses this via smooth sigmoid approximations to barriers in `valax/pricing/mc/payoffs.py`. The alternative **likelihood ratio method** differentiates the probability density instead of the payoff, but is not yet implemented.

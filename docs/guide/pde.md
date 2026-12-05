@@ -83,6 +83,31 @@ gamma = jax.grad(jax.grad(lambda s: pde_price(option, s, vol, rate, div, config)
     [PDE design doc](../architecture/pde-design.md#read-off-grid-detachment-and-second-order-greeks-gamma)
     for the full derivation ($\Gamma = (V_g'' - V_g')/S^2$).
 
+!!! warning "Known defect: the grid moves with the inputs, so volga (and bumped gamma) are wrong"
+
+    `pde_price` builds its grid inside the priced function, centred on spot
+    with a width proportional to vol. As vol moves, nodes slide past the
+    strike, and the price carries a small wiggle that autodiff differentiates
+    exactly. For a one-year call (strike 100, 20% vol, 3% rate) at spot 70,
+    volga by autodiff is −22.6 against a closed form of 114.5, and a finer
+    grid does not help; at spot 100 it is right. A bumped re-price rebuilds
+    the grid too, so a finite difference shrunk until it converges gives
+    −22.6 as well. A 1-vol-point bump gives 113.8, but as an average over node
+    crossings, not a converged derivative.
+
+    The grid also re-centres on a bumped spot (`stop_gradient` only shields
+    autodiff), so **bumped gamma converges to zero** for bumps below about
+    one cell; autodiff delta, gamma, vega and vanna are within 1% of the closed
+    form. Until it is fixed, take PDE Greeks by autodiff except volga, and get
+    volga, or any bumped Greek, from a grid built once and held constant:
+    compose `uniform_log_spot_grid` and `solve_backward_1d` directly, as
+    `examples/pitfalls/04_moving_mesh_breaks_the_derivative.py` does (volga
+    within 0.02%). Measured in
+    [Greeks § 6.4](../theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences);
+    written up, with the convergence studies and the open question about the
+    [PDE design doc](../architecture/pde-design.md)'s vega note, as
+    [Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input).
+
 ### Implementation details (1-D)
 
 - **Log-spot grid**: Uniform spacing in $x = \ln S$ ensures equal resolution

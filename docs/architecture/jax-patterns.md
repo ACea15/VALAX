@@ -645,7 +645,237 @@ VALAX uses `jax.value_and_grad`:
 
 ---
 
-## §7 — Common breakage modes (quick reference)
+## §7 — `stop_gradient` and numerical scaffolds
+
+### 7.1 What `stop_gradient` does
+
+`lax.stop_gradient(x)` returns `x` unchanged. Its tangent (forward mode) and
+its cotangent (reverse mode) are zero, at every order: JAX's docstring says it
+"prevents the flow of gradients during forward or reverse-mode automatic
+differentiation", including nested ones. So to `jax.grad`, `jax.jvp`,
+`jax.hessian` and any composition of them, the value is a constant.
+
+It does nothing outside autodiff. A second evaluation at a different input
+(a bumped re-price, another `vmap` lane, a scenario) recomputes everything
+from the new value, including whatever was built from the detached copy.
+
+### 7.2 On a grid: a constant grid, re-anchored at every evaluation
+
+The PDE grid is the case that matters. `uniform_log_spot_grid` centres its
+nodes on the detached spot (`valax/pricing/pde/grids.py:89`) and leaves the
+read-off query live:
+
+```python
+x_center = jnp.log(lax.stop_gradient(spot))   # grid placement: a constant to autodiff
+...
+price = read_off_1d(grid, values, jnp.log(spot))  # read-off: live
+```
+
+At the evaluation point $x_0$, the autodiff derivatives of
+$f(x) = P(\text{grid}(\text{sg}(x)), x)$ are exactly those of
+$g(x) = P(\text{grid}(x_0), x)$, the same scheme on a grid built once at $x_0$
+and held fixed: `stop_gradient` *is* a constant grid, as far as autodiff at
+that point can see. Away from the point the two functions differ, because $f$
+builds a new grid at every input. Measured on the 1-D Black–Scholes PDE
+(one-year call, strike 100, 20% vol, 300 × 200; spot 70 is the base point),
+with `stop_gradient` on both spot and vol at the placement site:
+
+| | Price and every 1st / 2nd derivative by autodiff at the base point | Bumped volga, $h = 10^{-4}$ | Bumped gamma, $h = 10^{-2}$ | Scenario at spot 300 (exact 202.955) |
+|---|---|---|---|---|
+| Grid from `stop_gradient(spot)`, `stop_gradient(vol)` | identical to 12 digits (volga 114.5162567750) | −22.621 | 0.000000 | 202.954 |
+| Grid built once at spot 70, vol 0.2 | identical to 12 digits (volga 114.5162567750) | 114.516 | 0.008797 | 57.929 (outside the grid, which spans spot 31.5–155.8) |
+
+So `stop_gradient` gives the right autodiff Greeks *and* an adaptive grid that
+follows every scenario, but bump-and-reprice through it differentiates a
+different function: the one whose grid moves. A converged bump then measures
+the grid's movement (zero gamma, the wrong volga), which is
+[Numerical Pitfalls entry 7](numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input).
+
+### 7.3 Which to use
+
+Neither dominates.
+
+- **`stop_gradient` at the placement site** suits valuation: the grid adapts
+  to every evaluation, so `vmap`-ed scenario sets and wide shocks stay inside
+  it, and autodiff Greeks equal the constant-grid ones. Its cost is that
+  autodiff and bumping disagree, so finite-difference validation, bumped
+  Greeks, and a P&L explain that compares a Taylor prediction with full
+  revaluation all see the grid's re-anchoring (an error of the order of the
+  discretisation error in value, but an $O(1)$ error in a converged second
+  difference).
+- **A grid built once, outside the differentiated function** makes autodiff
+  and bumping differentiate the same function, and the grid is explicit
+  rather than an invisible convention. Its cost is sizing. The solve lives on
+  a truncated domain with approximate boundary conditions: inside it a value
+  is an interpolation of the solution, near its edges the boundary condition
+  contaminates the solution, and beyond them `read_off_1d` returns the flat
+  edge value. A grid sized for the base point (±4 standard deviations of log
+  spot, spot 31.6–155.0 at spot 70 and 20% vol) prices spot 70 to 1.8e-4,
+  spot 140 to 1.5e-2, spot 160 to −5.1 and spot 300 to −145; at spot 70 and
+  60% vol, where the same domain is only about ±1.3 of the new standard
+  deviations, the error is −0.34. Sized once for the whole scenario set it is
+  fine: at ±8 standard deviations with the node count doubled (same spacing),
+  the four points spot 70 / 140 / 300 at 20% vol and spot 70 at 60% vol are
+  within 1.9e-4. So a fixed grid costs nodes, chosen up front for the widest
+  scenario, rather than accuracy.
+- **Cost is not "solve once versus solve every time".** Either way, each
+  call of the price or its `jax.grad` re-runs the solve. The difference is
+  what `vmap` can share: it batches only what depends on the batched input.
+  On a fixed grid spot enters only the read-off, so a spot ladder is one
+  solve plus many read-offs; a rebuilt grid depends on spot, so every lane
+  solves. Value and delta at 200 spots from 40 to 160: 1.0 ms on a fixed
+  ±8-standard-deviation grid of 600 nodes (the same as one point), 100.5 ms
+  on a rebuilt ±4 grid of 300 nodes (0.6 ms for one point), with max delta
+  errors of 3.5e-5 and 4.3e-4. Vol and rate scenarios change the operator,
+  so they need a solve per scenario on either grid.
+
+**The design VALAX adopts** (decided, not yet implemented;
+[roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)) uses
+both, each for what it fixes:
+
+1. **`stop_gradient` lives in the grid builder, on every placement input**
+   (spot, vol, and anything else that sizes or centres the grid). A grid can
+   then never move under autodiff, whoever builds it and wherever. Today
+   `uniform_log_spot_grid` detaches spot and leaves vol live, which is why
+   `pde_price`'s autodiff volga is wrong: a detach that has to be remembered
+   per input gets forgotten.
+2. **Pricers accept an explicit grid.** Left out, the pricer builds one from
+   its inputs (adaptive, right for one-off prices and scenarios). Passed in,
+   it is used as is.
+3. **Finite differences pass the grid built at the base point $X_0$**, and
+   evaluate every point of the stencil on it: $X_0 \pm \varepsilon/2$ for a
+   first derivative, $X_0 - h, X_0, X_0 + h$ for a second, the four corners
+   for a cross derivative. Calling the pricer at $X_0 + h$ *without* the grid
+   would rebuild it there, and the bump would measure the grid's movement
+   again. On that shared grid the finite difference converges to the
+   autodiff value
+   ([Numerical Pitfalls entry 7](numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input),
+   constant-grid table). Spot ladders pass one grid too, and cost one solve.
+
+Two rules whichever way you go:
+
+- **Detach at the placement site only.** `stop_gradient(vol)` returns a
+  detached *copy*; every other use of `vol` stays live, so nothing needs
+  re-activating afterwards. The same input must stay live in the operator
+  coefficients and the read-off. Measured at spot 70 (300 × 200), with `vol`
+  detached in different places:
+
+    | `vol` detached in | vega (exact 8.61873) | volga (exact 114.539) |
+    |---|---|---|
+    | nowhere (as shipped) | 8.65952 | −22.621 |
+    | the grid only | 8.61834 | 114.516 |
+    | the operator only | 0.04119 | −137.809 |
+    | both | 0 | 0 |
+
+    The shipped vega is the operator's contribution plus the grid's movement
+    (8.61834 + 0.04119, exactly, by the chain rule); volga also has a cross
+    term. Detaching the grid removes only the movement, the discretisation
+    artefact. The reverse is not available: no outer transform can restore a
+    term a function has detached internally, so a pricer that wants the
+    placement term measurable must expose the grid.
+- **Never use `stop_gradient` to make a wrong derivative go away.** It is for
+  terms that are genuinely not part of the derivative wanted, such as a
+  scaffold's placement or a solver's starting point
+  ([Gradients § 2](../theory/gradients.md#2-where-plain-autodiff-breaks)).
+
+---
+
+## §8 — Second derivatives: forward over reverse
+
+A second derivative is a derivative of a derivative, and JAX can take each
+level in either mode. Two compositions matter:
+
+- **Reverse over reverse**, `jax.grad(jax.grad(f, a), b)`: differentiates the
+  backward pass backwards. One call per entry.
+- **Forward over reverse**, `jax.jacfwd(jax.grad(f))`, which is what
+  `jax.hessian` is: pushes tangents through the backward pass. One call
+  returns the whole block, for example gamma, vanna and volga from
+  `jax.hessian(price, argnums=(spot, vol))`. This is the composition the
+  [Autodiff Cookbook](https://jax.readthedocs.io/en/latest/notebooks/autodiff_cookbook.html)
+  builds its Hessian from, and it carries one level of reverse-mode tape
+  rather than a tape of a tape.
+
+Both compute the same mathematical object. Measured on a one-year call at
+spot 90 (gamma, vanna and volga; three `grad(grad)` calls against one
+`jax.hessian`):
+
+| Pricer | Values | `grad(grad)` ×3: first call / warm | `jax.hessian`: first call / warm |
+|---|---|---|---|
+| Closed form | identical | 0.15 s / 0.02 ms | 0.09 s / 0.02 ms |
+| PDE 300 × 200 | identical | 1.01 s / 8.4 ms | 0.74 s / 5.9 ms |
+| CRR tree, 400 steps | identical | 0.15 s / 1.2 ms | 0.13 s / 1.0 ms |
+| Monte Carlo (diffrax paths) | — | raises (`while_loop`) | raises (`custom_vjp`) |
+| SABR smile vol, through `calibrate_sabr` (Hessian in the five quotes) | identical | 2.62 s / 0.11 ms (`jacrev(grad)`) | 2.26 s / 0.09 ms |
+
+Where the modes differ is in which custom rules they can pass through.
+Reverse over reverse fails through a backward pass that cannot itself be
+reverse-differentiated (a `while_loop` with dynamic bounds); forward over
+reverse fails through a `custom_vjp` with no forward rule. VALAX defines no
+custom derivative rules of its own; its dependencies' rules (optimistix's
+implicit adjoint, lineax's solves) support both, as the SABR row shows, and
+diffrax's are in §9. No route measured in VALAX runs in reverse over reverse
+and fails in forward over reverse (not every route has been tried).
+
+VALAX is split today: the risk layer (`valax/risk/state_sensitivities.py`,
+`valax/risk/sensitivities.py`) uses `jax.hessian`; `greeks()` and `greek()`
+(`valax/greeks/autodiff.py`) use `jax.grad(jax.grad(...))`. Moving `greeks()`
+to one `jax.hessian` over spot and vol gives the same values in one call and
+the mode diffrax supports ([roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)).
+
+Running is not the same as being right: either mode returns the exact second
+derivative of the function as written, including a zero gamma of a
+piecewise-linear price
+([Numerical Pitfalls entry 8](numerical-pitfalls.md#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink)).
+
+---
+
+## §9 — diffrax: adjoints and higher-order derivatives
+
+`diffeqsolve` takes an `adjoint=` argument that decides how it is
+differentiated, and the choice limits which derivatives exist. From the
+[diffrax adjoint reference](https://docs.kidger.site/diffrax/api/adjoints/) and
+the [second-order sensitivities example](https://docs.kidger.site/diffrax/examples/hessian/):
+
+| Adjoint | Reverse mode | Forward mode | Second order |
+|---|---|---|---|
+| `RecursiveCheckpointAdjoint` (default) | yes, one level (binomial checkpointing) | no | `jax.hessian` yes, unless saving with `SaveAt(ts=...)`; reverse over reverse no |
+| `DirectAdjoint` | yes | yes | both compositions |
+| `ForwardMode` | no | yes | — |
+
+The default's backward pass is a `while_loop` with dynamic bounds (no reverse
+over reverse) wrapped in a `custom_vjp` (no forward mode on the primal). The
+example page takes second derivatives as `jax.hessian`, asks for
+`scan_kind="bounded"` on Runge–Kutta solvers, and for `DirectAdjoint` when
+saving at many times. Measured on a replica of VALAX's GBM generator (Euler,
+50 steps; volga):
+
+| Save | Adjoint | Reverse over reverse | Forward over reverse |
+|---|---|---|---|
+| `SaveAt(t1=True)` | default | raises | runs |
+| `SaveAt(t1=True)` | `DirectAdjoint` | runs | runs |
+| `SaveAt(ts=...)` | default | raises ("Reverse-mode differentiation does not work for `lax.while_loop`…") | raises ("can't apply forward-mode autodiff (jvp) to a `custom_vjp` function") |
+| `SaveAt(ts=...)` | `DirectAdjoint` | runs | runs |
+
+Every route that runs returns the same number to every printed digit.
+
+**`DirectAdjoint` costs scale with `max_steps`**, which diffrax defaults to
+4096 whatever the step count. On the same generator (20,000 paths, 50 steps)
+the warm gradient took 0.94 s with the default adjoint, 1.48 s with
+`DirectAdjoint` at the default `max_steps`, and 1.00 s with `DirectAdjoint`
+and `max_steps=n_steps`. With a fixed step size, pass `max_steps=n_steps`.
+
+**In VALAX** the diffrax path generators (`generate_gbm_paths`,
+`sabr_paths.py`, `lmm_paths.py`) use the default adjoint with
+`SaveAt(ts=ts)`, so no second derivative runs through them in either mode;
+first-order Greeks are unaffected. The other generators are `lax.scan`
+loops, which have neither limit. Making them run is the smaller half of
+the problem: the pathwise second derivative of a kinked payoff is biased
+whichever adjoint computes it
+([Numerical Pitfalls entry 8](numerical-pitfalls.md#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink)).
+
+---
+
+## §10 — Common breakage modes (quick reference)
 
 The most-failure-prone JAX patterns and their fixes. Bookmark this section; it
 catches 80% of real bugs.
@@ -662,10 +892,13 @@ catches 80% of real bugs.
 | `jax.vmap` returns wrong shape | `in_axes` defaults to `0` (leading axis); your batch dim is somewhere else | Pass `in_axes=...` explicitly. For pytree inputs, `in_axes=HestonModel(0, None, None, ...)` or use `None` to broadcast |
 | Gradient explodes through a `lax.scan` of many steps | Recursive forward-mode accumulation; vanishing/exploding gradient through long sequences | Use `jax.checkpoint` (also known as `jax.remat`) inside the scan body to trade memory for stability |
 | `jnp.einsum` returns the wrong values | Subscripts use the wrong axis order, or `jnp.einsum` was called on a list (gets cast to array of objects) | Pass arrays explicitly with `,`-separated subscripts; if in doubt, write it out as an explicit `jnp.sum(a * b, axis=...)` first |
+| `ValueError: Reverse-mode differentiation does not work for lax.while_loop or lax.fori_loop with dynamic start/stop values` | Reverse over reverse (`jax.grad(jax.grad(...))`) through a dynamic loop, e.g. diffrax's default adjoint | Take second order as `jax.hessian` (§8); through diffrax see §9 |
+| `TypeError: can't apply forward-mode autodiff (jvp) to a custom_vjp function` | Forward mode (`jax.jvp`, `jax.jacfwd`, `jax.hessian`) through a `custom_vjp`, e.g. diffrax's default adjoint with `SaveAt(ts=...)` | `adjoint=diffrax.DirectAdjoint()` with `max_steps=n_steps` (§9) |
+| Bumped Greek disagrees with the autodiff Greek through a PDE, even with a converged bump | The grid is rebuilt from the inputs under `stop_gradient`, so bumps move it and autodiff does not | Bump on a grid built once and passed in (§7) |
 
 ---
 
-## §8 — Further reading
+## §11 — Further reading
 
 - **The official JAX documentation** is the canonical reference for primitive
   semantics. Particularly worth reading:

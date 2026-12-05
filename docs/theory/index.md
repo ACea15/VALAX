@@ -52,6 +52,7 @@ own page under `theory/`.
   - [6.1 Greeks as Derivatives](greeks.md#61-greeks-as-derivatives)
   - [6.2 Automatic Differentiation](greeks.md#62-automatic-differentiation)
   - [6.3 Pathwise Method for MC Greeks](greeks.md#63-pathwise-method-for-mc-greeks)
+  - [6.4 Greeks Across Engines: Autodiff and Finite Differences](greeks.md#64-greeks-across-engines-autodiff-and-finite-differences)
 - [Gradients: How Sensitivities Flow](gradients.md) — autodiff through explicit code, the implicit function theorem through a solve, unrolled time stepping, and the adjoint sweep through a chain of solves
   - [Calibration Chains: from Quotes to Risk](calibration-chains.md) — the same theory specified for calibration levels, with chains by asset class
 - [7. Risk Measures](risk-measures.md#7-risk-measures)
