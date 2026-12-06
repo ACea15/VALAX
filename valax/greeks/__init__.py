@@ -9,6 +9,9 @@ Two layers coexist:
   greeks for every method and asset class from one entry point.
 * :mod:`valax.greeks.modes` — *how* both layers differentiate (``mode=``):
   :class:`Reverse` (default), :class:`Forward`, :class:`FiniteDifference`.
+* :mod:`valax.greeks.convergence` — :func:`derivative_study`, autodiff
+  against a finite-difference convergence study across resolutions, with a
+  verdict (ok / bug / discretisation / non-smooth).
 * :mod:`valax.greeks.adjoint` / :mod:`valax.greeks.vol_adjoint` — quote-space
   (hedge-space) risk: the same gradient pushed one calibration further back, to
   the curve quotes and the volatility quotes a desk actually trades.
@@ -23,6 +26,12 @@ from valax.greeks.modes import (
     Forward,
     Reverse,
     SensitivityMode,
+)
+from valax.greeks.convergence import (
+    DerivativeStudy,
+    LevelStudy,
+    derivative_study,
+    format_study,
 )
 from valax.greeks.adjoint import (
     ILL_CONDITIONED_THRESHOLD,
@@ -85,6 +94,11 @@ __all__ = [
     "Forward",
     "FiniteDifference",
     "SensitivityMode",
+    # Is an autodiff Greek the derivative it claims? (convergence study)
+    "derivative_study",
+    "DerivativeStudy",
+    "LevelStudy",
+    "format_study",
     "market_gradient",
     "model_gradient",
     "spot_delta",

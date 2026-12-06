@@ -878,6 +878,10 @@ Corollaries:
       a kink);
     - a bump that matches the reference only outside any plateau is an
       average, not a derivative.
+
+    [`valax.greeks.derivative_study`](../api/greeks.md#derivative-convergence-study)
+    runs exactly this classification, plus a one-sided check that separates a
+    kink *at* the point from a bug.
 - **A scaffold is not part of the model.** A grid, a lattice or a quadrature
   node set is there to compute the value. Letting it depend on the inputs is a
   modelling choice nobody made on purpose, and `stop_gradient` only hides that

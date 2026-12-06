@@ -328,6 +328,46 @@ each, so a convergence study is a loop over step sizes and a subtraction
 The mode changes how the function is differentiated, not the function: every
 defect above is the same in every mode.
 
+The convergence study itself is
+[`derivative_study`](../api/greeks.md#derivative-convergence-study): give it
+the pricer at two or more resolutions as a function of a few scalar inputs,
+the point, the derivative's input positions and the exact value, and it
+sweeps the bump over half-decades, finds the plateau, refines, and returns
+the classification with its evidence:
+
+```python
+import jax.numpy as jnp
+
+from valax.greeks import derivative_study, format_study
+from valax.instruments.options import EuropeanOption
+from valax.pricing.pde.config import PDEConfig
+from valax.pricing.pde.solvers import pde_price
+
+
+def on_grid(config):            # x = (spot, vol, expiry), a tuple of scalars
+    return lambda x: pde_price(
+        EuropeanOption(strike=jnp.asarray(100.0), expiry=x[2], is_call=True),
+        x[0], x[1], jnp.asarray(0.03), jnp.asarray(0.0), config)
+
+
+study = derivative_study(
+    [on_grid(PDEConfig(n_spot=300, n_time=200)), on_grid(PDEConfig(n_spot=600, n_time=400))],
+    jnp.array([70.0, 0.2, 1.0]), (1, 1), reference=114.539)   # volga at spot 70
+study.verdict    # 'non-smooth'
+study.reason     # 'autodiff = converged bump = -22.5044 ≠ reference 114.539;
+                 #  error 137 → 137 under refinement'
+study.average    # True: a large vol bump hits 114 by averaging over node crossings
+print(format_study(study))      # every step's finite difference, plateau marked
+```
+
+Besides the four verdicts it reports `"raises"` (autodiff could not run, as
+for Monte Carlo vanna through diffrax) and separates a kink *at* the point —
+the CRR tree at spot 100, where a node sits on the strike and autodiff takes
+one one-sided slope while the central bump averages the two — from a bug.
+`bump_ok` grades the finite-difference route on its own: on the PDE,
+autodiff gamma is right but the converged bump is not, because a bumped spot
+re-centres the grid. § 6.5 runs this study on every engine, Greek and spot.
+
 ```python exec="on" html="on" source="tabbed-right" title="greeks_across_engines_plot.py"
 import numpy as np
 from plotly.subplots import make_subplots
@@ -444,3 +484,91 @@ fig.update_yaxes(type="log", title_text="|delta error|", exponentformat="power",
 fig.update_layout(legend=dict(x=0.82, y=0.38), margin=dict(t=50))
 print(render(fig, height=720))
 ```
+
+### 6.5 Which Greeks to Trust, per Engine
+
+<!-- coverage-map -->
+
+The § 6.4 figure measures errors at one bump size. This map applies the
+[convergence study](../api/greeks.md#derivative-convergence-study) to every
+cell instead: the same one-year call (strike 100, vol 20%, rate 3%) through
+the closed form, the PDE (300×200 → 600×400), the CRR tree (400 → 800 steps)
+and Monte Carlo (10k → 40k paths, fixed key), for six Greeks — theta as
+$-\partial V/\partial T$ — at spots 70, 100 and 130. The top panel is
+autodiff's verdict; the bottom one grades the other route, the finite
+difference shrunk until it converges. Hover a cell for the numbers, the
+reason and the [§ 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)
+roadmap item that owns a defect.
+
+| Verdict | Meaning |
+|---|---|
+| ok | autodiff matches the closed form (1% for PDE and tree, 5% for Monte Carlo) |
+| discretisation | autodiff = converged bump ≠ closed form, and refinement reduces the error |
+| non-smooth | autodiff = converged bump ≠ closed form without improving, the bump never converges, or a kink sits at the point |
+| raises | autodiff cannot run |
+| bug | autodiff ≠ converged bump (none today) |
+
+Nothing is computed here: the figure reads `tests/golden/engine_derivatives.csv`,
+which `tests/test_greeks/test_engine_derivatives.py` re-measures cell by cell.
+A change in any verdict fails that test until the file is regenerated
+(`REGEN_GOLDEN=1`), and every defective cell must name its owner, so this map
+moves with the code.
+
+```python exec="on" html="on" source="tabbed-right" title="engine_derivatives_map.py"
+import csv
+
+from plotly.subplots import make_subplots
+from _figures import REPO_ROOT, render
+
+with open(REPO_ROOT / "tests/golden/engine_derivatives.csv", newline="") as fh:
+    rows = list(csv.DictReader(fh))
+engines = list(dict.fromkeys(r["engine"] for r in rows))
+greeks = list(dict.fromkeys(r["greek"] for r in rows))
+spots = list(dict.fromkeys(r["spot"] for r in rows))
+assert len(rows) == len(engines) * len(greeks) * len(spots) == 72
+cell = {(r["engine"], r["greek"], r["spot"]): r for r in rows}
+
+# Discrete colour per outcome: green right, amber converging, coral wrong, violet raises.
+AUTODIFF = {"ok": (0, "ok"), "discretisation": (1, "disc."), "non-smooth": (2, "non-smooth"),
+            "bug": (2, "bug"), "raises": (3, "raises"), "consistent": (1, "—")}
+BUMP = {"True": (0, "ok"), "False": (2, "wrong"), "": (2, "no plateau")}
+SCALE = [(0.0, "#2e7d4f"), (0.25, "#2e7d4f"), (0.25, "#ffb300"), (0.5, "#ffb300"),
+         (0.5, "#ff7a6b"), (0.75, "#ff7a6b"), (0.75, "#9575cd"), (1.0, "#9575cd")]
+
+
+def fmt(value):
+    return f"{float(value):.6g}" if value else "—"
+
+
+x = [[g for g in greeks for _ in spots], [f"S={float(s):g}" for _ in greeks for s in spots]]
+fig = make_subplots(rows=2, cols=1, vertical_spacing=0.2,
+                    subplot_titles=["autodiff", "converged finite difference"])
+for row, (field, legend) in enumerate((("verdict", AUTODIFF), ("bump_ok", BUMP)), start=1):
+    z, text, hover = [], [], []
+    for e in engines:
+        cells = [cell[e, g, s] for g in greeks for s in spots]
+        z.append([legend[c[field]][0] for c in cells])
+        text.append([legend[c[field]][1] for c in cells])
+        hover.append([
+            f"{e} · {c['greek']} · spot {float(c['spot']):g}<br>"
+            f"autodiff {fmt(c['autodiff'])} · bump {fmt(c['plateau'])} · "
+            f"exact {fmt(c['reference'])}<br>{c['reason']}"
+            + (f"<br>owner: § 5.8 {c['owner']}" if c["owner"] else "")
+            for c in cells])
+    fig.add_heatmap(z=z, x=x, y=engines, text=text, texttemplate="%{text}",
+                    customdata=hover, hovertemplate="%{customdata}<extra></extra>",
+                    colorscale=SCALE, zmin=-0.5, zmax=3.5, showscale=False,
+                    xgap=2, ygap=2, row=row, col=1)
+    fig.update_yaxes(autorange="reversed", row=row, col=1)
+fig.update_layout(margin=dict(t=40, b=40))
+print(render(fig, height=620))
+```
+
+The map reads as § 6.4 does, with two things a single bump could not show.
+On the PDE, autodiff gamma and vanna are right while the converged bump is
+wrong (a bumped spot re-centres the grid), and volga is wrong both ways. The
+tree at spot 100 has a node on the strike: autodiff returns one one-sided
+slope and the central bump averages the two, which the study reports as a
+kink at the point rather than a bug. Monte Carlo theta raises by autodiff
+(the paths integrate up to the expiry being differentiated) while its
+converged bump is right.

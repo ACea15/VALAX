@@ -179,6 +179,34 @@ average, and the layer should say so. FD is the non-thin part: bump
 conventions per leaf kind, and which leaves (`declared_entries`, as
 `market_risk` already uses) — two prices per declared input.
 
+**Status 2026-12-06 — Step 1 done for the European call.** Library module
+`valax/greeks/convergence.py` (`derivative_study`, `DerivativeStudy`,
+`LevelStudy`, `format_study`; user decision: library, not a test helper).
+Functions take the inputs as a tuple of scalars so only the studied entries
+carry a tangent (needed: diffrax refuses a traced expiry even when spot is
+differentiated); the sweep runs through one cached `jit(vmap(f))` per
+function, with the stencils of `FiniteDifference` / `hessian`. Additions
+found necessary while measuring: a one-sided check (forward vs backward
+plateaus) that reclassifies a first-order "bug" as a kink at the point
+(CRR delta at spot 100: autodiff 0.585 is the backward slope, the central
+bump 0.5987 averages 0.612 / 0.585 — the `jnp.maximum` tie question);
+`bump_ok` (the bump route's own verdict); `bump_rtol`; verdict `"raises"`.
+Tests: `tests/test_greeks/test_convergence.py` (18, synthetic) and
+`tests/test_greeks/test_engine_derivatives.py` (72 cells pinned in the
+artifact `tests/golden/engine_derivatives.csv`, regenerated with
+`REGEN_GOLDEN=1`; fast 42 in ~12 s, slow 30 in ~2 min). The docs plot that
+file without computing anything (`docs/theory/greeks.md` § 6.5, a coverage
+map on `docs/coverage.md`); a fix regenerates the artifact and the figure
+follows. `OWNERS` (in the test) must name a § 5.8 item for every defective
+cell and drop it when fixed. Measured (beyond § 1): PDE autodiff gamma is
+right at every spot but its converged bump is ≈ 0 (also vanna at 70 / 130);
+PDE volga at 130 has no plateau; tree vega and theta at 70 are 3–4% off
+(classified discretisation over 400 → 800); MC theta's bump is right while
+autodiff raises; MC vega at 130 is 4.9% off at 40k paths / 25 Euler steps
+(inside the 5% MC tolerance; candidate evidence for fix-list item 1, Euler
+bias). No noise model for MC: tolerances are per engine. Theta is in the
+matrix (`scale=-1`).
+
 **Step 1 — Harness (do first, on Step 0).** A test helper that, for a pricing
 function and an input, returns AD and a finite-difference convergence study
 (a list of h, every stencil on the frozen numerics of Step 0), plus grid

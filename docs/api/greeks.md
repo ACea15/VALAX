@@ -37,6 +37,26 @@ pure scalar function of a pytree.
 
 ::: valax.greeks.modes.resolve_mode
 
+## Derivative convergence study
+
+Is an autodiff Greek the derivative it claims? `derivative_study` compares
+autodiff with a finite-difference convergence study across resolutions and
+classifies the result (ok / bug / discretisation / non-smooth / raises) —
+the method of
+[Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input),
+with a worked example in
+[Greeks § 6.4](../theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences)
+and the per-engine map it produces in
+[Greeks § 6.5](../theory/greeks.md#65-which-greeks-to-trust-per-engine).
+
+::: valax.greeks.derivative_study
+
+::: valax.greeks.DerivativeStudy
+
+::: valax.greeks.LevelStudy
+
+::: valax.greeks.format_study
+
 ## Compute all Greeks at once
 
 ::: valax.greeks.greeks
