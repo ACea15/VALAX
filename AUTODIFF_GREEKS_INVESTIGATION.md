@@ -73,22 +73,135 @@ and the detached variant builds the grid with `uniform_log_spot_grid(S, lax.stop
      the HW tree** are suspect (the lattice guide only claims they are "finite");
    - local-vol and Heston PDE recipes (`v0`/`theta` already detached for the
      mesh; check the grid-width reference vol);
-   - time grids: does `expiry` (theta) move a mesh? does anything snap exercise
-     dates with `round(t/dt)` on a differentiated `t`?
+   - time grids and theta: see question 5.
 3. **Does the fix change prices?** Detaching only stops *gradients* through the
    mesh; forward values are unchanged. Confirm bit-identical prices.
 4. **Quote-risk chains:** calibrations that price through the PDE or a tree
    (Cheyette through the frozen-y PDE, PDE-engine basket fits, `method="pde"`
    co-terminal bootstrap) differentiate through these meshes. Re-run the
-   adjoint = autodiff = full-recalibration-FD tests at small *and* large bumps.
+   adjoint = autodiff = full-recalibration-FD tests with an FD convergence
+   study (every stencil on frozen numerics, Step 0), and check whether the
+   moving-mesh error in the calibration Jacobian disturbs the solver's
+   convergence.
+5. **Theta (added 2026-12-05).** The equity grid width also scales with
+   √expiry (`grids.py:90`, `x_width = half_width * vol * jnp.sqrt(expiry)`),
+   and `market_greeks.theta` takes PDE / MC theta by a one-day calendar bump
+   (`market_greeks.py` ~line 392), which rebuilds the grid at T − dt. Estimate
+   at spot 70, 300 nodes: a node at the strike's distance moves ~0.18 in
+   log-spot per year of T, so it crosses the strike every ~0.03 y (~11 days);
+   a one-day bump therefore measures the local wiggle slope — expect a
+   first-order error like vega's 0.5–1% (unmeasured). Also: the time grid
+   `dt = T / n_time` moves with T, and the short-rate PDEs snap dates with
+   `jnp.round(times / dt)` (`rates_payoffs.py:112, 253, 374, 488`), piecewise
+   constant in T. Quick check: a bump-size sweep on PDE theta vs the closed
+   form, moving vs frozen grid.
+6. **Kinks a fixed grid does not remove (added 2026-12-05).** On a fixed grid
+   the American / Bermudan exercise boundary still crosses nodes as inputs
+   move; the short-rate recipes smooth the projection (`project_max`), the
+   equity recipes ignore `smooth_payoff`. Expect equity American gamma /
+   volga to wiggle even after Step 2 — measure with the harness. Same
+   question, one order worse, for payoff *discontinuities* on a grid
+   (digitals, barrier knock-outs): the cell average of a step is C⁰, not C¹.
+   Feeds Step 2c.
+7. **Heston / SLV QE branch switch in MC (added 2026-12-05).** The QE scheme
+   picks its branch with `jnp.where(psi <= psi_c, v_quad, v_exp)`,
+   `psi_c = 1.5` (`valax/pricing/mc/paths.py:212`,
+   `valax/pricing/mc/slv_paths.py:168`). If the two branches map the same
+   random draw to different `v_next` at `psi = psi_c`, the fixed-seed price
+   *jumps* as parameters move, and pathwise *first-order* Heston / SLV Greeks
+   (v0, kappa, theta, xi, rho) miss the jump contribution, i.e. are biased —
+   not only second order. Quick check: evaluate both branches at
+   `psi = psi_c ± 1e-9` for the same draw; if they differ, measure the bias
+   of pathwise vega vs a CRN finite-difference convergence study and vs COS.
+8. **Interpolated vol surfaces (added 2026-12-05).** `GridVolSurface`
+   (`valax/surfaces/grid.py`) is bilinear in (strike, expiry), and Dupire
+   (`valax/pricing/analytic/dupire.py:152-156`) takes `∂²w/∂k²` by autodiff:
+   within a cell that misses the curvature concentrated at the strike nodes,
+   so local vol may be wrong next to them. `SVIVolSurface` interpolates total
+   variance linearly in expiry (`svi.py:161, 206`), so `∂w/∂T` jumps at
+   every expiry pillar. The SLV leverage surface is bilinear too
+   (`valax/surfaces/leverage.py`), so pathwise second-order Greeks through it
+   carry the kink problem of entry 8. Measure: local vol from a Grid surface
+   built from a smooth (e.g. SVI) surface vs the smooth surface's own local
+   vol, near and between nodes; LV-PDE / LV-MC prices and Greeks on both.
+
+Suggested order for the next session: the quick checks first (1: git blame;
+5: theta bump sweep; 7: QE branch match at `psi_c`), since each takes minutes
+and may reorder the plan; then 6 and 8, the most likely to reveal new
+defects; then Step 0 / Step 1.
 
 ## 3. Plan
 
-**Step 1 — Harness (do first).** Add a test helper that, for a pricing
-function and a parameter, returns AD, FD(small h), FD(large h) and a
-classification (bug / non-smooth / discretisation). Parametrise it over
-engines × Greeks × spots, including second order and cross terms. Mark slow
-cases `@pytest.mark.slow`. This turns every item below into a red/green test.
+**Status 2026-12-06 — Step 0 modes done, freezing open.** Implemented in
+`valax/greeks/modes.py`: `Reverse()`, `Forward(batch_size=None)`,
+`FiniteDifference(rel_step=1e-4, abs_step=1e-6, scheme="central",
+batch_size=1)` — mode *objects*, not strings, dispatched on the exact type;
+pytree kernels `value_and_gradient` / `gradient` (same structure as
+`eqx.filter_grad`, optional `filter_spec`) and `hessian` (flat vector). Wired
+into `market_gradient`, `model_gradient`, `spot_delta`,
+`curve_pillar_deltas`, `dual_delta`, `theta`, `market_greeks`, `market_risk`,
+`greeks()`, `greek()`; `mode=None` is bit-identical to before (theta keeps
+its rule). Forward / FD differentiate only the declared entries. Per-kind
+bump conventions were *not* built: the FD step is per element,
+`max(rel·|x|, abs)`, and the result is in derivative units like the other
+modes (reporting units stay in `KeyedSensitivities`). Quote risk keeps its
+two functions. Tests: `tests/test_greeks/test_modes.py`. Still open
+(roadmap § 5.8 "Freeze the numerics"): the PDE grid (needs Step 2's explicit
+grid) and the diffrax adjoint (`Forward()` raises a TypeError through the
+diffrax MC routes). Observed while documenting: PDE theta by `Reverse()`
+runs (−6.414132 vs exact −6.414028; the default one-day bump gives
+−6.417010) — input for open question 5. PDE delta differs between modes
+(autodiff 0.636813, central FD 0.636832; closed form 0.636831), the
+moving-grid effect in spot for bumps.
+
+**Step 0 — Sensitivity modes + frozen numerics (design discussed with the
+user, 2026-12-05; do with Step 1).** A thin layer on the sensitivity
+functions, not on `price()` (whose `method=` already names the engine):
+`mode="reverse"` (default; today's `eqx.filter_grad`), `mode="forward"`
+(`jvp` / `jacfwd`: few inputs, many outputs — spot-ladder vega, revaluation
+directions), or `mode=FiniteDifference(h=..., scheme="central")` (a spec
+object, since FD needs per-input-kind bump conventions: relative spot,
+absolute vol, bp on zero rates vs DFs, …). Second order: `jax.hessian` /
+second differences. Every mode returns the same pytree (`MarketRisk`,
+gradient pytrees), so comparing modes is a pytree subtraction. Applies to
+`market_gradient`, `model_gradient`, `market_risk`, `market_greeks`,
+`greeks()`; unifies the existing ad-hoc choices (theta's autodiff-vs-bump
+rule, quote risk's adjoint / autodiff routes).
+It is only thin if every mode differentiates the same function, so the layer
+first calls `freeze_numerics(instrument, model, market, method, config)`,
+which materialises everything input-dependent at the base point X0 and returns
+a config used by all modes: the PDE grid (fills the optional explicit grid of
+Step 2 — this answers Step 2's open question: an array field on
+`PDEConfig`), the MC key (common random numbers) and, for `mode="forward"`,
+the diffrax adjoint (`DirectAdjoint`, `max_steps=n_steps`). The CRR tree has
+nothing to freeze (its lattice moves with spot and vol): FD through it is an
+average, and the layer should say so. FD is the non-thin part: bump
+conventions per leaf kind, and which leaves (`declared_entries`, as
+`market_risk` already uses) — two prices per declared input.
+
+**Step 1 — Harness (do first, on Step 0).** A test helper that, for a pricing
+function and an input, returns AD and a finite-difference convergence study
+(a list of h, every stencil on the frozen numerics of Step 0), plus grid
+refinement, and classifies the result with § 1's key diagnostic (bug /
+non-smooth / discretisation / average). Parametrise over engines × Greeks ×
+spots, including second order and cross terms. Mark slow cases
+`@pytest.mark.slow`. This turns every item below into a red/green test.
+Include theta (by `mode=Reverse()` against the closed form and an FD study
+on frozen numerics) in the Greeks axis.
+
+**Step 1b — Non-differentiable fields, declared at the field (user,
+2026-12-06; roadmap § 5.9, first item).** Do before Step 2, because Step 2's
+explicit grid is the first array field that must never carry a gradient.
+Convention: hashable settings stay `eqx.field(static=True)`; integer data is
+non-differentiable by dtype; array fields that must not be differentiated
+get a marker in their field definition (metadata, read by one VALAX filter),
+and the code reading them applies `lax.stop_gradient` (so raw `jax.grad` is
+safe as well). `valax.greeks.modes` excludes marked leaves by default; a test
+walks the public modules and fails on an unmarked numerical array. Leaves
+that are differentiable but not risk factors are fine: naming and dropping is
+the reporting layer's job, not the field's. Open: the metadata key and the
+helper (`frozen_field()`?), and whether `eqx.filter_grad` callers outside
+`valax.greeks` (quote risk, calibration) should go through the same filter.
 
 **Step 2 — PDE fix. Design decided (with the user, 2026-12-05;
 `docs/architecture/jax-patterns.md` § 7.3):**
@@ -103,15 +216,60 @@ for cross terms). Open: how `PDEConfig` / `price()` carry the grid (an
 explicit grid field vs a reference point). `stop_gradient` alone fixes AD but
 leaves bumps moving the grid (bumped gamma → 0 today); the explicit grid
 fixes bumps.
+Expiry is a placement input too (`x_width ∝ vol·√T`), so this step also
+cleans PDE theta by autodiff (Step 5c). The explicit grid is a Step 1b
+non-differentiable field.
 Resolve open question 1 before merging. Acceptance: § 6.4's PDE row all green
 (volga < 1%), existing PDE / QuantLib comparison tests unchanged, prices
 bit-identical.
 
+**Step 2b — PDE gamma from the read-off.** Spot Greeks on a fixed grid are
+derivatives of `read_off_1d` (a C¹ cubic Hermite), so gamma's error jumps at
+nodes. Measured on a fixed ±8-sd, 600 × 200 grid, 200 spots from 40 to 160
+(1-year call, K 100, vol 0.2): delta max error 3.5e-5; gamma median 3.5e-5,
+max 4.9e-4 (2.7%) at spot 81, 0.08 cells from a node; about 1% relative at
+spots 40, 130, 160; about 2e-4 relative at 70 and 100. Try reading gamma
+from the grid's own second difference (the discrete V_SS, as the operator
+sees it), interpolated, and compare with the harness; also a C² read-off
+(cubic spline). Keep the curvature-carrying property the design note needs
+(pde-design.md, read-off section). Evidence and table:
+`docs/guide/pde.md` § 4, "Where each input enters".
+
+**Step 2c — Payoff smoothing as a shared layer, not per engine (user,
+2026-12-05).** Today smoothing lives in four places with three conventions:
+`valax/pricing/pde/payoff_smoothing.py` (exact cell average in 1-D,
+bias-neutral C¹ kernel in 2-D; width = the node's cell half-variation;
+switch `PDEConfig.smooth_payoff`, applied by the short-rate recipes, **ignored
+by the equity recipes**); the Hull-White trinomial tree, which imports those
+kernels from the PDE package (`smooth_payoff` on its config); MC sigmoid
+smoothing of barrier and exercise indicators (`valax/pricing/mc/payoffs.py`,
+`recipes.py`), with the width stored **on the instrument**
+(`EquityBarrierOption.smoothing`, static) or a recipe argument (default 0.1%
+of the exercise price); and nothing for the CRR tree or the MC European.
+Design: a shared module of payoff primitives (positive part, indicator,
+exercise max / projection) taking a kernel and a width source, configured
+through each engine's config (not the instrument: instruments are data-only).
+Keep the two kinds distinct, because they do different jobs:
+- *resolution-scaled* (numerical remedy): width from the engine's resolution
+  (grid cell, tree node spacing), bias → 0 under refinement, prices the true
+  contract — the PDE/tree cell average; MC's analogue is a different
+  mechanism (conditional expectation over the last step, Brownian bridge);
+- *fixed-width* (contract regularisation): width ε in payoff units,
+  independent of resolution, bias that does not vanish and must be stated —
+  what MC pathwise second order needs (pitfall 05's softplus sweep: volga
+  7.54 / 3.39 / 2.35 at ε = 2 / 1 / 0.5 vs exact 2.42).
+Consumers: equity PDE recipes (cell average would shrink the volga wiggle of
+entry 7 — C¹ only, so not remove it; measure), CRR tree (Step 3 b), MC
+(Step 5 b). Moving `payoff_smoothing.py` out of `pricing/pde/` must keep the
+short-rate and HW-tree results bit-identical. Migrating
+`EquityBarrierOption.smoothing` off the instrument is an API change: plan a
+deprecation path.
+
 **Step 3 — Tree.** Options, to be compared with the harness:
 (a) fixed node lattice centred on `stop_gradient(spot)` with an interpolated
-read-off at spot (the PDE approach); (b) smoothed terminal payoff (cell
-averaging, or Black-Scholes at the penultimate step, "BBS"); (c) document
-bump-only Greeks. Acceptance: delta error O(1/n), non-zero correct gamma, or
+read-off at spot (the PDE approach); (b) smoothed terminal payoff through the
+Step 2c layer (cell averaging at the node spacing, or Black-Scholes at the
+penultimate step, "BBS"); (c) document bump-only Greeks. Acceptance: delta error O(1/n), non-zero correct gamma, or
 an explicit documented refusal.
 
 **Step 4 — Audit the suspects** in open question 2 with the harness, HW tree
@@ -128,12 +286,28 @@ path generators then still needs `DirectAdjoint`, with `max_steps=n_steps`
 Measurements: `docs/architecture/jax-patterns.md` §§ 7–9. (b) make them *right*: a running
 second derivative of a kinked payoff is still biased (vanna, volga) or zero
 (gamma). Options: a smoothed payoff with a documented width / bias trade-off
-(the existing `smoothing` used for barriers generalises), the likelihood-ratio
+(the fixed-width kind of the Step 2c layer), the likelihood-ratio
 or a mixed pathwise-LR estimator (already planned), or conditional
 expectation over the last step. Decide whether second-order MC Greeks should
 be refused, warned about, or smoothed by default. Acceptance: vanna, volga,
 gamma by autodiff within MC error of FD and of the closed form, with the
 smoothing bias measured and stated.
+
+**Step 5c — Theta by autodiff (user, 2026-12-06; roadmap § 5.8, "Theta by
+autodiff on every engine").** The default rule's premise ("the time grid
+cannot be differentiated") is wrong: `n_time` is static, `dt = T / n_time`
+is a float. Measured with `mode=Reverse()`: European PDE −6.414132 (exact
+−6.414028, one-day bump −6.417010); American PDE −2.237416 (bump −2.239735,
+FD at 1e-3·T −2.237349); the tree already uses autodiff. To switch the
+default: (a) MC fails ("t0 cannot be autodifferentiated": paths integrate
+over `[0, T]` with save times from `T`) — time change to `[0, 1]` with `T`
+in the coefficients (`μT`, `σ√T`), which also helps Step 5's exact sampler;
+(b) PDE grid width ∝ √T — Step 2; (c) event dates snapped to the time grid
+(`rates_payoffs.py` `jnp.round(times / dt)`) — event-aligned time grids, or
+document the limit. Then `theta(mode=None)` uses autodiff everywhere and the
+one-day bump stays as `FiniteDifference(rel_step=0, abs_step=1/365,
+scheme="backward")`. Fix the `theta` docstring and the tutorial § 8 text with
+it. Date-based (rates) trades: the valuation-time leaf of § 4 below.
 
 **Step 6 — Docs.** The `docs/theory/greeks.md` § 6.4 self-checks pin today's
 behaviour (they assert the PDE volga error > 50%), so each fix will fail the
@@ -146,7 +320,47 @@ its evidence), the open rows in `docs/theory/gradients.md` § 2, the scripts
 the header to "fixed in …"), and flip the items in roadmap § 5.8 plus the
 caveat in its "Current State" Greeks row.
 
-## 4. Related items already on the fix list
+**Sequence.** 0 (modes, done) → 1 harness → 1b field convention → 2 PDE
+(+ 2b gamma read-off) → 2c smoothing layer → 3 tree → 4 audit → 5 MC second
+order → 5c theta → 6 docs (as each step lands, not at the end — the § 6.4
+self-checks force it). Separately, not part of this plan: the dispatch
+change (exact-type dispatch, tuple `register_pricer`, rule rewording in
+CONTRIBUTING § 2.7 / AGENTS.md).
+
+## 4. Beyond the engines: risk over the input pytrees
+
+Direction agreed with the user (2026-12-06); roadmap § 5.9. A risk engine
+reports thousands of factors, not named Greeks. `price()` is a pure function
+of pytrees, so the gradient over `(instrument, model, market)` *is* the full
+risk; names are a separate reporting layer. Principles:
+
+- Differentiate every differentiable leaf. A leaf that is not a risk factor
+  is harmless (the reporting layer maps or drops it); a leaf that must not
+  be differentiated is declared in its field definition (Step 1b).
+- Labels come from key paths (`tree_flatten_with_path`), reusing the
+  `KeyedFactorLayout` identifiers rather than a second flattening.
+- Trader factors (buckets, quotes, units, zero rates vs DFs, tenor-stable
+  identities) are composable linear maps applied after the gradient.
+- Adjoint chains need not run end to end: stop at a level (risk to curve or
+  surface nodes), sweep a sub-chain (model leg only, or curves → vols with
+  the model fixed), and expose the cotangent at every level. Today
+  `chain_adjoint` always sweeps to the quotes and returns only quote /
+  fixed-input cotangents.
+- Theta as a gradient entry for date-based trades: a float valuation-time
+  leaf `τ` on `MarketState`, with a declared hold-fixed convention;
+  instantaneous `∂V/∂t` (no cash-flow / fixing / exercise jumps) vs the
+  one-day roll of roadmap § 4.4 (with them).
+- Scale: one reverse pass for a book total; per-trade risk sparse via
+  `declared_entries`; second order by Hessian-vector products and bucketed
+  gammas, not full Hessians.
+
+Prerequisite: the engine steps of § 3 — with thousands of factors finite
+differences are a cross-check, so autodiff has to be right on every engine.
+Suggested order after § 3: whole-input sensitivity in one call → path-labelled
+factor table → partial adjoint chains → reporting layer → `τ` → second order
+at scale → book-level pass.
+
+## 5. Related items already on the fix list
 
 1. Exact GBM sampler; `paths.py` docstring calls Euler unbiased for GBM.
 2. `flat_curve` docstring says flat extrapolation keeps the zero rate constant

@@ -15,6 +15,28 @@ below differentiates `expiry` exactly where the engine allows it.
     (Black-76, Bachelier) `dividend_rho` will error — call
     [`greek`][valax.greeks.greek] for the specific Greek you need instead.
 
+## Sensitivity modes
+
+Every function on this page except the quote-space ones takes `mode=`: *how*
+to differentiate, with the same pytree back whatever the mode — see
+[tutorial § 8](../guide/tutorial-unified-pricing.md#choosing-how-to-differentiate-mode).
+The kernels `value_and_gradient`, `gradient` and `hessian` apply a mode to any
+pure scalar function of a pytree.
+
+::: valax.greeks.Reverse
+
+::: valax.greeks.Forward
+
+::: valax.greeks.FiniteDifference
+
+::: valax.greeks.modes.value_and_gradient
+
+::: valax.greeks.modes.gradient
+
+::: valax.greeks.modes.hessian
+
+::: valax.greeks.modes.resolve_mode
+
 ## Compute all Greeks at once
 
 ::: valax.greeks.greeks

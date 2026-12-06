@@ -320,6 +320,14 @@ payoff. Whichever route, check it against a convergence study of the finite
 difference (the classification in
 [Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)).
 
+Both routes are one argument apart in the library: every sensitivity function
+takes `mode=Reverse()` (the default), `Forward()` or
+`FiniteDifference(rel_step=..., abs_step=...)`, and returns the same pytree in
+each, so a convergence study is a loop over step sizes and a subtraction
+([tutorial § 8](../guide/tutorial-unified-pricing.md#choosing-how-to-differentiate-mode)).
+The mode changes how the function is differentiated, not the function: every
+defect above is the same in every mode.
+
 ```python exec="on" html="on" source="tabbed-right" title="greeks_across_engines_plot.py"
 import numpy as np
 from plotly.subplots import make_subplots

@@ -18,12 +18,20 @@ Three sensitivity families (§6.1)
   (``∂/∂strike``) and **theta** (``∂/∂expiry``), the latter following the
   autodiff-vs-bump policy of §6.2.
 
-Everything is a thin wrapper over ``eqx.filter_grad`` of ``price(...).price``:
-because ``price`` is a pure function of ``(instrument, model, market)``, one
-backward pass yields a *pytree-shaped* gradient whose leaves are read out by
-the convenience accessors below.  Nothing here re-prices by finite difference
-except theta on the PDE/MC path, where the time grid is a static discretisation
-that cannot be differentiated through.
+By default everything is a thin wrapper over ``eqx.filter_grad`` of
+``price(...).price``: because ``price`` is a pure function of ``(instrument,
+model, market)``, one backward pass yields a *pytree-shaped* gradient whose
+leaves are read out by the convenience accessors below.  Nothing re-prices by
+finite difference by default except theta on the PDE/MC path, where the time
+grid is a static discretisation that cannot be differentiated through.
+
+Every function takes ``mode=`` (:mod:`valax.greeks.modes`): ``Reverse()``
+(the default), ``Forward(...)`` or ``FiniteDifference(...)``. All modes return
+the same pytree, so they can be compared by subtraction. Forward and finite
+differences cost one pass or two prices per differentiated scalar, so they
+differentiate only the entries the trade declares
+(:func:`~valax.core.resolve.declared_entries`; the route contract guarantees
+the gradient is zero elsewhere) and return zeros for the other market leaves.
 
 The Jacobian stack (§6.3)
 -------------------------
@@ -56,6 +64,62 @@ from jax import Array
 from valax.core.market_state import DEFAULT_ID, MarketState
 from valax.core.pricing import auto_method, price
 from valax.core.resolve import discount_id_of, underlying_id_of
+from valax.greeks.modes import (
+    Reverse,
+    SensitivityMode,
+    gradient,
+    resolve_mode,
+    value_and_gradient,
+)
+
+
+#: Market slots ``declared_entries`` does not describe: a non-reverse
+#: ``market_gradient`` differentiates them in full rather than assume zero.
+_UNDECLARED_SLOTS = ("fixings", "credit_curves")
+
+
+def _market_filter(
+    market: MarketState,
+    entries: dict[str, tuple[str, ...]],
+    whole_slots: tuple[str, ...] = (),
+) -> MarketState:
+    """Boolean pytree over ``market``: the inexact leaves of the named entries.
+
+    Args:
+        market: The market.
+        entries: ``slot -> ids`` (slots as on ``DeclaredEntries``; curves are
+            keyed by curve id inside the graph).
+        whole_slots: Slots whose every inexact leaf is kept.
+
+    Returns:
+        A ``MarketState``-shaped pytree of booleans (a ``filter_spec``).
+    """
+    def keep(path: tuple, leaf: Any) -> bool:
+        if not eqx.is_inexact_array(leaf):
+            return False
+        slot = path[0].name
+        if slot in whole_slots:
+            return True
+        ids = entries.get(slot, ())
+        if not ids:
+            return False
+        ident = path[2].key if slot == "curves" else path[1].key
+        return ident in ids
+
+    return jax.tree_util.tree_map_with_path(keep, market)
+
+
+def _declared_filter(
+    instrument: Any,
+    model: Any,
+    market: MarketState,
+    whole_slots: tuple[str, ...] = (),
+) -> MarketState:
+    """``filter_spec`` of the entries ``price(instrument, model, market)`` declares."""
+    from valax.core.resolve import declared_entries
+
+    declared = declared_entries(instrument, model, market)
+    return _market_filter(market, declared._asdict(), whole_slots)
 
 
 # ── Core: gradient pytrees ───────────────────────────────────────────
@@ -84,6 +148,7 @@ def market_gradient(
     method: str = "auto",
     config: Any = None,
     key: Any = None,
+    mode: SensitivityMode | None = None,
 ) -> MarketState:
     """``∇`` of the price w.r.t. the market — a ``MarketState``-shaped pytree.
 
@@ -93,6 +158,10 @@ def market_gradient(
     :func:`spot_delta` / :func:`curve_pillar_deltas`, or consume the whole
     pytree for an all-at-once risk pass.
 
+    Under ``Forward`` / ``FiniteDifference`` only the declared entries plus
+    the slots the declaration does not cover (fixings, credit curves) are
+    differentiated; the other leaves are returned as zeros.
+
     Args:
         instrument: A VALAX instrument pytree.
         model: A VALAX model pytree, or ``None`` for curve-discounted pricing.
@@ -100,16 +169,23 @@ def market_gradient(
         method: ``"analytic" | "lattice" | "pde" | "mc" | "auto"``.
         config: Method-specific numerical settings.
         key: PRNG key (required for ``method="mc"``).
+        mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
+            ``Reverse()``).
 
     Returns:
         A ``MarketState`` gradient pytree.
     """
+    mode = resolve_mode(mode)
+
     def fn(m: MarketState) -> Float[Array, ""]:
         return _price_scalar(
             instrument, model, m, method=method, config=config, key=key
         )
 
-    return eqx.filter_grad(fn)(market)
+    if type(mode) is Reverse:
+        return eqx.filter_grad(fn)(market)
+    spec = _declared_filter(instrument, model, market, _UNDECLARED_SLOTS)
+    return gradient(mode, fn, market, spec)
 
 
 def model_gradient(
@@ -120,6 +196,7 @@ def model_gradient(
     method: str = "auto",
     config: Any = None,
     key: Any = None,
+    mode: SensitivityMode | None = None,
 ) -> Any:
     """``∇`` of the price w.r.t. the model parameters (model greeks).
 
@@ -130,6 +207,8 @@ def model_gradient(
         method: Pricing method.
         config: Method-specific numerical settings.
         key: PRNG key (required for ``method="mc"``).
+        mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
+            ``Reverse()``).
 
     Returns:
         A model-shaped gradient pytree (e.g. ``grad.vol``, ``grad.v0``).
@@ -150,43 +229,52 @@ def model_gradient(
             instrument, mod, market, method=method, config=config, key=key
         )
 
-    return eqx.filter_grad(fn)(model)
+    return gradient(mode, fn, model)
 
 
 # ── Sentinel-aware leaf accessors (mirror MarketState resolution) ─────
 
 
-def _lookup_asset_grad(grad_table: dict, market_table: dict, key: str):
-    """Read a per-asset grad leaf, honouring the single-asset sentinel."""
-    if key in grad_table:
-        return grad_table[key]
+def _asset_key(market_table: dict, key: str) -> str:
+    """The key a per-asset entry is filed under (single-asset sentinel)."""
+    if key in market_table:
+        return key
     if key == DEFAULT_ID and len(market_table) == 1:
-        return next(iter(grad_table.values()))
+        return next(iter(market_table))
     raise KeyError(
         f"No sensitivity for asset {key!r} "
         f"(available: {sorted(market_table)})."
     )
 
 
-def _lookup_curve_grad(grad_graph, market_graph, curve_id: str | None):
-    """Read a curve grad, honouring the ``_default_`` / single-curve rule."""
-    gc = grad_graph.curves
+def _lookup_asset_grad(grad_table: dict, market_table: dict, key: str):
+    """Read a per-asset grad leaf, honouring the single-asset sentinel."""
+    return grad_table[_asset_key(market_table, key)]
+
+
+def _curve_key(market_graph, curve_id: str | None) -> str:
+    """The id a curve is filed under (``_default_`` / single-curve rule)."""
     mc = market_graph.curves
     if curve_id is None or curve_id == DEFAULT_ID:
-        if DEFAULT_ID in gc:
-            return gc[DEFAULT_ID]
-        if len(gc) == 1:
-            return next(iter(gc.values()))
+        if DEFAULT_ID in mc:
+            return DEFAULT_ID
+        if len(mc) == 1:
+            return next(iter(mc))
         raise KeyError(
             f"MarketState holds {len(mc)} curves and none under the "
             f"{DEFAULT_ID!r} sentinel; pass curve_id explicitly "
             f"(available: {sorted(mc)})."
         )
-    if curve_id not in gc:
+    if curve_id not in mc:
         raise KeyError(
             f"Curve {curve_id!r} not in MarketState (available: {sorted(mc)})."
         )
-    return gc[curve_id]
+    return curve_id
+
+
+def _lookup_curve_grad(grad_graph, market_graph, curve_id: str | None):
+    """Read a curve grad, honouring the ``_default_`` / single-curve rule."""
+    return grad_graph.curves[_curve_key(market_graph, curve_id)]
 
 
 # ── Named market greeks ──────────────────────────────────────────────
@@ -201,8 +289,12 @@ def spot_delta(
     method: str = "auto",
     config: Any = None,
     key: Any = None,
+    mode: SensitivityMode | None = None,
 ) -> Float[Array, ""]:
     """``∂price/∂spot`` for the instrument's underlying.
+
+    Under ``Forward`` / ``FiniteDifference`` only this spot is differentiated
+    (one pass, or two prices for a central difference).
 
     Args:
         instrument: A VALAX instrument pytree.
@@ -213,6 +305,8 @@ def spot_delta(
         method: Pricing method.
         config: Method-specific numerical settings.
         key: PRNG key (MC only).
+        mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
+            ``Reverse()``).
 
     Returns:
         The spot delta.
@@ -220,10 +314,23 @@ def spot_delta(
     Raises:
         KeyError: If the market carries no spot for the underlying.
     """
-    grad = market_gradient(
-        instrument, model, market, method=method, config=config, key=key
-    )
+    mode = resolve_mode(mode)
     aid = asset_id if asset_id is not None else underlying_id_of(instrument)
+    if type(mode) is Reverse:
+        grad = market_gradient(
+            instrument, model, market, method=method, config=config, key=key
+        )
+        return _lookup_asset_grad(grad.spots, market.spots, aid)
+
+    spec = _market_filter(market, {"spots": (_asset_key(market.spots, aid),)})
+    grad = gradient(
+        mode,
+        lambda m: _price_scalar(
+            instrument, model, m, method=method, config=config, key=key
+        ),
+        market,
+        spec,
+    )
     return _lookup_asset_grad(grad.spots, market.spots, aid)
 
 
@@ -236,12 +343,16 @@ def curve_pillar_deltas(
     method: str = "auto",
     config: Any = None,
     key: Any = None,
+    mode: SensitivityMode | None = None,
 ) -> Float[Array, " n_pillars"]:
     """``∂price/∂DF(pillar)`` for one curve — the raw key-rate sensitivity.
 
     This is the ``∇_MarketState price`` leg of the Jacobian stack (§6.3):
     aggregate it to tenor buckets with :func:`bucketed_curve_deltas`, or
     compose it with a bootstrap quote-Jacobian for hedge-space risk.
+
+    Under ``Forward`` / ``FiniteDifference`` only this curve's pillars are
+    differentiated.
 
     Args:
         instrument: A VALAX instrument pytree.
@@ -252,14 +363,29 @@ def curve_pillar_deltas(
         method: Pricing method.
         config: Method-specific numerical settings.
         key: PRNG key (MC only).
+        mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
+            ``Reverse()``).
 
     Returns:
         The per-pillar discount-factor sensitivities.
     """
-    grad = market_gradient(
-        instrument, model, market, method=method, config=config, key=key
-    )
+    mode = resolve_mode(mode)
     cid = curve_id if curve_id is not None else discount_id_of(instrument)
+    if type(mode) is Reverse:
+        grad = market_gradient(
+            instrument, model, market, method=method, config=config, key=key
+        )
+        return _lookup_curve_grad(grad.curves, market.curves, cid).discount_factors
+
+    spec = _market_filter(market, {"curves": (_curve_key(market.curves, cid),)})
+    grad = gradient(
+        mode,
+        lambda m: _price_scalar(
+            instrument, model, m, method=method, config=config, key=key
+        ),
+        market,
+        spec,
+    )
     return _lookup_curve_grad(grad.curves, market.curves, cid).discount_factors
 
 
@@ -299,6 +425,7 @@ def dual_delta(
     method: str = "auto",
     config: Any = None,
     key: Any = None,
+    mode: SensitivityMode | None = None,
 ) -> Float[Array, ""]:
     """``∂price/∂strike`` — a contract greek (§6.1).
 
@@ -309,6 +436,8 @@ def dual_delta(
         method: Pricing method.
         config: Method-specific numerical settings.
         key: PRNG key (MC only).
+        mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
+            ``Reverse()``).
 
     Returns:
         The dual delta.
@@ -321,6 +450,7 @@ def dual_delta(
             f"{type(instrument).__name__} has no strike; dual_delta is a "
             f"strike sensitivity."
         )
+    mode = resolve_mode(mode)
 
     def fn(strike: Float[Array, ""]) -> Float[Array, ""]:
         inst = eqx.tree_at(lambda i: i.strike, instrument, strike)
@@ -328,7 +458,17 @@ def dual_delta(
             inst, model, market, method=method, config=config, key=key
         )
 
-    return jax.grad(fn)(jnp.asarray(instrument.strike))
+    if type(mode) is Reverse:
+        return jax.grad(fn)(jnp.asarray(instrument.strike))
+    return gradient(mode, fn, _as_inexact(instrument.strike))
+
+
+def _as_inexact(x: Any) -> Float[Array, "..."]:
+    """``x`` as a floating-point array (so every mode differentiates it)."""
+    x = jnp.asarray(x)
+    if jnp.issubdtype(x.dtype, jnp.inexact):
+        return x
+    return x.astype(jnp.result_type(float))
 
 
 def theta(
@@ -340,17 +480,24 @@ def theta(
     config: Any = None,
     key: Any = None,
     dt: float = 1.0 / 365.0,
+    mode: SensitivityMode | None = None,
 ) -> Float[Array, ""]:
     r"""Calendar theta ``dV/dt`` — value change per unit time passing (§6.2).
 
     Time passing advances calendar time by ``dt`` and shrinks time-to-expiry
-    by ``dt``, so ``theta = -∂V/∂T``.  The mechanism depends on the method:
+    by ``dt``, so ``theta = -∂V/∂T``.  With ``mode=None`` the mechanism
+    depends on the method:
 
     * **analytic / lattice** — ``expiry`` is a smooth year-fraction float, so
-      ``theta = -jax.grad(price, expiry)`` (exact autodiff).
+      ``theta = -jax.grad(price, expiry)`` (exact autodiff; ``Reverse()``).
     * **pde / mc** — ``expiry`` also fixes the time-grid / step count (a static
       discretisation you cannot differentiate through), so a finite-difference
-      calendar bump ``(V(T - dt) - V(T)) / dt`` is used instead.
+      calendar bump ``(V(T - dt) - V(T)) / dt`` is used instead — the same
+      formula as ``FiniteDifference(rel_step=0, abs_step=dt,
+      scheme="backward")``.
+
+    An explicit ``mode`` overrides the rule: ``theta = -∂V/∂T`` taken in that
+    mode, for every method (``dt`` is then unused).
 
     Args:
         instrument: An instrument carrying a smooth ``expiry`` float.
@@ -359,7 +506,10 @@ def theta(
         method: Pricing method (``"auto"`` resolves via the policy table).
         config: Method-specific numerical settings.
         key: PRNG key (MC only).
-        dt: Finite-difference step for the PDE/MC path (year fraction).
+        dt: Finite-difference step for the PDE/MC path (year fraction) when
+            ``mode`` is ``None``.
+        mode: How to differentiate (:mod:`valax.greeks.modes`); ``None``
+            applies the method rule above.
 
     Returns:
         The theta.
@@ -379,6 +529,17 @@ def theta(
             "in P4; compute it explicitly by rolling the MarketState, or use "
             "an instrument parameterised by a float time-to-expiry."
         )
+
+    if mode is not None:
+        mode = resolve_mode(mode)
+
+        def fn_mode(t: Float[Array, ""]) -> Float[Array, ""]:
+            inst = eqx.tree_at(lambda i: i.expiry, instrument, t)
+            return _price_scalar(
+                inst, model, market, method=resolved, config=config, key=key
+            )
+
+        return -gradient(mode, fn_mode, _as_inexact(expiry))
 
     if resolved in ("analytic", "lattice"):
         def fn(t: Float[Array, ""]) -> Float[Array, ""]:
@@ -441,6 +602,7 @@ def market_risk(
     method: str = "auto",
     config: Any = None,
     key: Any = None,
+    mode: SensitivityMode | None = None,
 ) -> MarketRisk:
     """One backward pass: the price's sensitivity to each declared entry.
 
@@ -451,6 +613,10 @@ def market_risk(
     :func:`bucketed_curve_deltas`, or take quote-space risk through the
     calibration chain (:func:`~valax.greeks.quote_risk.quote_risk_adjoint`).
 
+    Under ``Forward`` / ``FiniteDifference`` the same report is built by
+    differentiating the declared entries only (one pass, or two prices for a
+    central difference, per declared scalar).
+
     Args:
         instrument: A VALAX instrument pytree.
         model: A VALAX model pytree, or ``None``.
@@ -458,12 +624,15 @@ def market_risk(
         method: Pricing method.
         config: Method-specific numerical settings (``None``: the default).
         key: PRNG key (MC only).
+        mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
+            ``Reverse()``).
 
     Returns:
         A :class:`MarketRisk`.
     """
     from valax.core.resolve import declared_entries
 
+    mode = resolve_mode(mode)
     declared = declared_entries(instrument, model, market)
 
     def fn(m: MarketState) -> Float[Array, ""]:
@@ -471,7 +640,11 @@ def market_risk(
             instrument, model, m, method=method, config=config, key=key
         )
 
-    value, grad = eqx.filter_value_and_grad(fn)(market)
+    if type(mode) is Reverse:
+        value, grad = eqx.filter_value_and_grad(fn)(market)
+    else:
+        spec = _market_filter(market, declared._asdict())
+        value, grad = value_and_gradient(mode, fn, market, spec)
     return MarketRisk(
         price=value,
         curves={c: grad.curves.curves[c].discount_factors for c in declared.curves},
@@ -499,6 +672,7 @@ def market_greeks(
     config: Any = None,
     key: Any = None,
     include_theta: bool = True,
+    mode: SensitivityMode | None = None,
 ) -> dict[str, Float[Array, ""]]:
     """Price plus the common named greeks in as few passes as possible.
 
@@ -517,6 +691,8 @@ def market_greeks(
         config: Method-specific numerical settings.
         key: PRNG key (MC only).
         include_theta: Whether to compute theta (extra pricing passes).
+        mode: How to differentiate (:mod:`valax.greeks.modes`), passed to
+            every greek; ``None`` keeps :func:`theta`'s method rule.
 
     Returns:
         A dict with ``price`` and whichever of ``delta`` / ``vega`` / ``rho``
@@ -531,14 +707,15 @@ def market_greeks(
         try:
             result["delta"] = spot_delta(
                 instrument, model, market,
-                method=method, config=config, key=key,
+                method=method, config=config, key=key, mode=mode,
             )
         except KeyError:
             pass
 
     if model is not None:
         mgrad = model_gradient(
-            instrument, model, market, method=method, config=config, key=key
+            instrument, model, market, method=method, config=config, key=key,
+            mode=mode,
         )
         for name, field in (
             ("vega", "vol"),
@@ -551,7 +728,8 @@ def market_greeks(
 
     if include_theta and getattr(instrument, "expiry", None) is not None:
         result["theta"] = theta(
-            instrument, model, market, method=method, config=config, key=key
+            instrument, model, market, method=method, config=config, key=key,
+            mode=mode,
         )
 
     return result

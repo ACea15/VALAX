@@ -583,23 +583,81 @@ grad.curves["_default_"].discount_factors.shape # (21,)     — per-pillar
 float(model_gradient(call, model, market).vol)  # 37.524035 — vega
 ```
 
+### Choosing how to differentiate: `mode=`
+
+Every sensitivity function — `market_gradient`, `model_gradient`,
+`spot_delta`, `curve_pillar_deltas`, `dual_delta`, `theta`, `market_greeks`,
+`market_risk`, and the kernel-layer [`greeks()`](../api/greeks.md#valax.greeks.greeks)
+— takes a `mode=` that says *how* to differentiate, leaving *what* is
+differentiated alone:
+
+| Mode | Mechanism | Cost for `n` inputs | Use it for |
+|---|---|---|---|
+| `Reverse()` (default) | one backward pass (AAD) | ≈ a few prices, any `n` | everyday risk |
+| `Forward(batch_size=None)` | one Jacobian-vector product per input | `n` passes, no tape | few inputs; memory-bound pricers |
+| `FiniteDifference(rel_step=1e-4, abs_step=1e-6, scheme="central", batch_size=1)` | bump and re-price, same `key` and `config` | `2n` prices (`n + 1` one-sided) | cross-checking autodiff; convergence studies |
+
+Every mode returns the same pytree with the same units, so comparing two modes
+is a subtraction:
+
+```python
+from valax.greeks import FiniteDifference, Forward, Reverse, market_risk
+
+ad = market_risk(call, model, market)                        # Reverse()
+fd = market_risk(call, model, market, mode=FiniteDifference())
+float(ad.spots["_default_"]), float(fd.spots["_default_"])
+# (0.6368306512, 0.6368306426)  — central difference, h = 1e-4 · spot
+
+jax.tree.map(lambda a, b: jnp.max(jnp.abs(a - b)), fd, ad)   # every leaf ≤ 9e-9
+float(model_gradient(call, model, market, mode=Forward()).vol)   # 37.524035
+```
+
+Forward and finite differences pay per differentiated scalar, so the market
+functions differentiate only the entries the trade
+[declares](#every-entry-the-trade-touches-market_risk) (`spot_delta` and
+`curve_pillar_deltas` only their own leaf) and return zeros elsewhere — exact,
+because the route contract proves the gradient is zero there. `batch_size`
+trades memory for speed: how many directions (or bumped prices) are evaluated
+together under `jax.vmap`; `None` means all at once. Monte Carlo bumps share
+the `key`, so their noise cancels (common random numbers).
+
+Two limits, both on [roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines):
+
+- **A mode does not change the function.** A Greek that autodiff gets wrong
+  because the priced function is not smooth — the PDE grid that moves with
+  vol, the tree's moving nodes, a payoff kink under a pathwise second
+  derivative ([Greeks § 6.4](../theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences))
+  — is wrong in every mode. Finite differences through the PDE still rebuild
+  the grid around each bumped input, so the PDE delta differs between modes
+  (`0.636813` by autodiff, `0.636832` by central difference); which one to
+  trust is a convergence question, not a mode choice.
+- **`Forward()` cannot run through diffrax's default adjoint.** The Monte
+  Carlo routes built on `diffrax` raise a `TypeError` that says so; use
+  `Reverse()` or `FiniteDifference(...)` there until the adjoint can be
+  chosen.
+
 ### Theta: autodiff where it is valid, a bump where it is not
 
-`theta` is not one mechanism but a policy, because `expiry` is not always a
-smooth number:
+With the default `mode=None`, `theta` is not one mechanism but a policy,
+because `expiry` is not always a smooth number:
 
 - **analytic / lattice** — `expiry` is a smooth year-fraction float, so
   `theta = -∂V/∂T` by exact autodiff → `-6.414028`.
-- **PDE / MC** — `expiry` also fixes the time grid (a static discretisation you
-  cannot differentiate through), so a finite-difference calendar bump is used
-  → `-6.417010` for the same option.
+- **PDE / MC** — `expiry` also fixes the time grid, so a calendar bump of one
+  day is used → `-6.417010` for the same option. It is
+  `FiniteDifference(rel_step=0, abs_step=1/365, scheme="backward")`.
 - **Rates instruments** — dates are integer ordinals, so "theta" is a
   valuation-date *roll*, not a derivative. `theta` raises
   `NotImplementedError` rather than return a plausible wrong number.
 
+An explicit `mode` overrides the policy: `theta = -∂V/∂T` taken in that mode,
+whatever the engine.
+
 ```python
 float(theta(call, model, market))                                   # -6.414028
 float(theta(call, model, market, method="pde", config=PDEConfig()))  # -6.417010
+float(theta(call, model, market, method="pde", config=PDEConfig(),
+            mode=Reverse()))                                         # -6.414132
 ```
 
 ### Curve risk: pillars → buckets → quotes

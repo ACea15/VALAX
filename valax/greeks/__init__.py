@@ -7,6 +7,8 @@ Two layers coexist:
 * :mod:`valax.greeks.market_greeks` — the unified layer over the ontology's
   ``price(instrument, model, market)`` (P4), giving market / model / contract
   greeks for every method and asset class from one entry point.
+* :mod:`valax.greeks.modes` — *how* both layers differentiate (``mode=``):
+  :class:`Reverse` (default), :class:`Forward`, :class:`FiniteDifference`.
 * :mod:`valax.greeks.adjoint` / :mod:`valax.greeks.vol_adjoint` — quote-space
   (hedge-space) risk: the same gradient pushed one calibration further back, to
   the curve quotes and the volatility quotes a desk actually trades.
@@ -16,6 +18,12 @@ Two layers coexist:
 """
 
 from valax.greeks.autodiff import greeks, greek
+from valax.greeks.modes import (
+    FiniteDifference,
+    Forward,
+    Reverse,
+    SensitivityMode,
+)
 from valax.greeks.adjoint import (
     ILL_CONDITIONED_THRESHOLD,
     CalibrationLevel,
@@ -72,6 +80,11 @@ from valax.greeks.market_greeks import (
 __all__ = [
     "greeks",
     "greek",
+    # How a sensitivity function differentiates (mode=)
+    "Reverse",
+    "Forward",
+    "FiniteDifference",
+    "SensitivityMode",
     "market_gradient",
     "model_gradient",
     "spot_delta",

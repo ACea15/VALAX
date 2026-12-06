@@ -108,6 +108,93 @@ gamma = jax.grad(jax.grad(lambda s: pde_price(option, s, vol, rate, div, config)
     [PDE design doc](../architecture/pde-design.md)'s vega note, as
     [Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input).
 
+### Where each input enters, and what its derivative costs
+
+On a fixed grid the inputs play two different roles, and their derivatives
+cost different amounts:
+
+- **Vol, rate and dividend are coefficients of the operator.** A new value is
+  a new PDE, so a new solve. Their derivatives go *through* the solve:
+  reverse mode adds one backward (adjoint) solve per price differentiated,
+  and returns the sensitivity to every operator input at once; forward mode
+  adds one tangent solve per input, and returns it at every node.
+- **Spot is only where the solution is read.** One solve gives $V(0, x)$ at
+  every node, so delta and gamma at any spot inside the grid are derivatives
+  of the read-off interpolant and need no further solve.
+
+```python
+import jax
+import jax.numpy as jnp
+
+from valax.instruments.options import EuropeanOption
+from valax.models import BlackScholesModel
+from valax.pricing.pde.boundary import bs_european_boundary
+from valax.pricing.pde.coefficients import bs_operator
+from valax.pricing.pde.grids import read_off_1d, uniform_log_spot_grid
+from valax.pricing.pde.schemes import solve_backward_1d
+from valax.pricing.pde.terminal import vanilla_terminal
+
+rate, div, expiry = jnp.asarray(0.03), jnp.asarray(0.0), jnp.asarray(1.0)
+option = EuropeanOption(strike=jnp.asarray(100.0), expiry=expiry, is_call=True)
+vol = jnp.asarray(0.2)
+
+# One grid, built once and wide enough for every spot we will read off.
+grid = uniform_log_spot_grid(jnp.asarray(70.0), vol, expiry, n=600, half_width=8.0)
+
+
+def values_at_nodes(v):
+    """V(0, x) at every node: the only place vol enters."""
+    model = BlackScholesModel(vol=v, rate=rate, dividend=div)
+    return solve_backward_1d(bs_operator(model, grid),
+                             bs_european_boundary(grid, option.strike, rate, div, True),
+                             vanilla_terminal(grid, option.strike, True),
+                             expiry=expiry, n_time=200, theta=0.5)
+
+
+def price(spot, v):
+    return read_off_1d(grid, values_at_nodes(v), jnp.log(spot))   # spot enters only here
+
+
+spots = jnp.linspace(40.0, 160.0, 200)
+
+# Spot Greeks at every spot: one solve, the rest is read-off.
+delta, gamma = jax.jit(jax.vmap(lambda s: (jax.grad(price, 0)(s, vol),
+                                           jax.grad(jax.grad(price, 0), 0)(s, vol))))(spots)
+
+# Vega at every spot: forward mode, one tangent solve for the whole ladder.
+vega = jax.jit(jax.vmap(lambda s: jax.jvp(lambda v: price(s, v), (vol,), (1.0,))[1]))(spots)
+
+# Vega at one spot: reverse mode, one adjoint solve.
+vega_70 = jax.jit(jax.grad(price, 1))(jnp.asarray(70.0), vol)
+```
+
+`vmap` batches only what depends on the batched input, so on this grid the
+solve runs once for the whole spot ladder. Measured for the 200 spots above
+(600 × 200, warm, one machine):
+
+| Quantity | What runs | Time | Max error vs closed form |
+|---|---|---|---|
+| Price | one solve | 1.0 ms | — |
+| Delta and gamma | one solve + read-offs | 1.0 ms | 3.5e-5 / 4.9e-4 |
+| Vega, forward mode | one solve + one tangent solve | 2.2 ms | 2.1e-3 (vega up to about 38) |
+| Vega, reverse mode | one adjoint solve per spot | 124 ms | 2.1e-3 |
+| Vega at one spot, reverse mode | one solve + one adjoint solve | 3.1 ms | — |
+| Price at 200 vols | 200 solves | 195 ms | — |
+
+So the mode follows the shape of the question: many spots and one coefficient
+favour forward mode; one price and many coefficients (a bucketed local-vol
+vega) favour reverse mode; second order is forward over reverse
+([JAX Patterns § 8](../architecture/jax-patterns.md#8-second-derivatives-forward-over-reverse)).
+The split relies on the grid not moving with any input. `pde_price` rebuilds
+its grid from spot and vol on every call, so a ladder through it solves once
+per spot, and its volga is wrong (warning above); the grid design that fixes
+both is [JAX Patterns § 7.3](../architecture/jax-patterns.md#73-which-to-use).
+
+Spot Greeks are the read-off's derivatives, so their accuracy is the
+interpolant's. Delta is within 3.5e-5 everywhere above. Gamma has a median
+error of 3.5e-5 but reaches 4.9e-4 (2.7%) at spot 81, 0.08 of a cell from a
+node: the cubic read-off is C¹, so its second derivative jumps at nodes.
+
 ### Implementation details (1-D)
 
 - **Log-spot grid**: Uniform spacing in $x = \ln S$ ensures equal resolution

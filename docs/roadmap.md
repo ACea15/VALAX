@@ -15,7 +15,7 @@ This roadmap organizes every missing piece into prioritized tiers. Each tier unl
 | **Instruments** | **Priced:** `EuropeanOption`, `AmericanOption`, `EquityBarrierOption`, `AsianOption`, `LookbackOption`, `VarianceSwap`, `DigitalOption`, `SpreadOption`, `WorstOfBasketOption`; `ZeroCouponBond`, `FixedRateBond`, `FloatingRateBond`, `CallableBond`, `PuttableBond`; `Caplet`, `Cap`, `InterestRateSwap`, `Swaption`, `BermudanSwaption`, `OISSwap`, `CrossCurrencySwap`, `TotalReturnSwap`, `CMSSwap`, `CMSSpreadSwap`, `CMSCapFloor`, `RangeAccrual`; `ZeroCouponInflationSwap`, `YearOnYearInflationSwap`, `InflationCapFloor`; `FXForward`, `FXVanillaOption`; `FixedLeg`, `FloatingLeg`, `MultiLegSwap` — the leg representation, carrying compounding conventions, an amortising notional and a curve descriptor **per leg** ([Tier 1.4](#14-trade-representation-and-cashflow-engine)). **Pytree defined, pricer on the roadmap:** `ConvertibleBond`, `CompoundOption`, `ChooserOption`, `Autocallable`, `Cliquet`, `FXBarrierOption`, `QuantoOption`, `TARF`, `FXSwap`, `CDS`, `CDOTranche` |
 | **Models** | Black-Scholes, **Heston (MC + Fang-Oosterlee COS semi-analytic)**, SABR (analytic + MC), LMM (MC with PCA factors), **Hull-White (analytic ZCB, trinomial tree, MC, PDE)**, **G2++ (two-factor Gaussian; MC + PDE)**, **Cheyette (quasi-Gaussian 1F/2F skew; MC + PDE)** — all three short-rate models with constant or piecewise-constant σ(t), **Local Volatility (Dupire from SVI/SABR/Grid surfaces; MC + PDE)**, **SLV (Heston × leverage; MC)**, **Multi-asset GBM (correlated)** |
 | **Pricing** | Black-Scholes, Black-76, Bachelier, SABR analytic; **Heston Fang-Oosterlee COS**; **Dupire local vol (Gatheral IV-space)**; Monte Carlo (GBM, Heston, SABR, Local Vol, **SLV**, **multi-asset GBM**, LMM, **Hull-White**, **G2++**, **Cheyette**); Crank-Nicolson 1-D PDE; **2-D ADI PDE (Heston)**; **short-rate PDE (Hull-White, G2++, Cheyette)**; CRR binomial tree; Hull-White trinomial tree |
-| **Greeks** | 1st order (delta, vega, rho) and 2nd order (gamma, vanna, volga) via autodiff; key-rate durations via curve pytree differentiation. **Known defects (open):** PDE volga, CRR-tree gamma / vanna / volga and Monte Carlo gamma / vanna / volga by autodiff are wrong ([§ 5.8](#58-autodiff-greeks-through-numerical-engines)) |
+| **Greeks** | 1st order (delta, vega, rho) and 2nd order (gamma, vanna, volga) via autodiff; key-rate durations via curve pytree differentiation; `mode=` on every sensitivity function — reverse (default), forward or finite differences, same pytree back. **Known defects (open):** PDE volga, CRR-tree gamma / vanna / volga and Monte Carlo gamma / vanna / volga by autodiff are wrong ([§ 5.8](#58-autodiff-greeks-through-numerical-engines)) |
 | **Curves** | `DiscountCurve` with log-linear interpolation, flat extrapolation (the only interpolation mode shipped). Keyed multi-curve container `CurveGraph` / `CurveSpec`; joint multi-curve Newton bootstrap `bootstrap_curve_graph` over 11 quote types, returning a `CalibrationResult` (traceable convergence, repricing residuals, `condition_number()`; fitted quotes via `fitted_curve_quotes`); market-quote sensitivity `quote_jacobian` via implicit differentiation; `SurvivalCurve`, `InflationCurve`, `FixingHistory`, pluggable futures-convexity hooks |
 | **Dates** | Act/360, Act/365, **Act/Act (ISDA, exact)**, 30/360, **Bus/252**; ordinal-based date arithmetic; schedule generation with day-of-month preservation, end-of-month rolls and short/long front/back **stubs**, returning `(accrual_start, accrual_end, payment_dates)`; **accrued interest and clean/dirty prices**; **business-day calendars and adjustment** for TARGET, SOFR/SIFMA, NYSE, London, Tokyo and Brazil, with union/intersection for cross-currency ([Tier 1.3](#13-business-calendars-and-holiday-schedules)). Adjustment is opt-in — the default convention remains `"unadjusted"` |
 | **Calibration** | SABR, Heston, **Hull-White, G2++, Cheyette (1F/2F)**, and **SLV leverage** calibration with LM / BFGS / Optax solvers; parameter constraint transforms. Curve bootstrap (sequential, simultaneous, joint `CurveGraph`) with implicit-diff quote Jacobian; survival curves from CDS spreads via the closed-form credit-triangle approximation (*not* a repricing bootstrap — see [3.4](#34-credit-derivatives)); SABR / SVI vol surfaces, **swaption cube, optionlet surface** |
@@ -1290,7 +1290,7 @@ One programme for two audiences: **FRTB teams** (standardised approach, internal
 
 - [ ] **2-D grids for desks** (spot × vol, curve × curve) — 1-D spot / vol / rate ladders ship with W1d; the product grids are the open *Two-dimensional revaluation grids* item of [§ 1](#1-risk-engine-keyed-end-to-end-bar-portfolio-aggregation)
 - [ ] **Node-level vega buckets per surface** — on top of W1b
-- [ ] **Theta, carry and roll-down by valuation-date roll** — re-dating the market and the trade together; today `valax.greeks.theta` raises `NotImplementedError` for date-based rates trades. Blocker: a valuation-date roll on `MarketState`
+- [ ] **Theta, carry and roll-down by valuation-date roll** — re-dating the market and the trade together; today `valax.greeks.theta` raises `NotImplementedError` for date-based rates trades. The roll is the one-day P&L including cash-flow, fixing and exercise jumps; the instantaneous theta is the valuation-time leaf of [§ 5.9](#59-risk-over-the-input-pytrees). Blocker: a valuation-date roll on `MarketState`
 - [ ] **Hedge optimiser** — solve for hedge notionals in a chosen instrument set, minimising P&L variance, a tail measure, or SA capital (W3), plus transaction cost, with `optimistix` / `lineax`. Blocker: W1a; the capital objective needs W3
 - [ ] **Marginal / incremental VaR and ES, per trade** — see [§ 4.1](#41-var-and-expected-shortfall). Blocker: W1a
 - [ ] **Historical crisis replay and reverse stress** — see [§ 4.2](#42-stress-testing-and-scenario-analysis)
@@ -1528,6 +1528,36 @@ same kinks); interim routes are on the
 - [ ] **Audit other meshes sized by a differentiated input** — barrier PDE
   half-width (∝ model vol), `centred_state_grid` for the short-rate PDEs,
   Hull-White tree spacing $\Delta x = \sigma\sqrt{3\,\Delta t}$ (bucketed vega)
+- [x] **Sensitivity modes over `price()`** — `mode=` on every sensitivity
+  function (`market_risk`, `market_gradient`, `model_gradient`, `spot_delta`,
+  `curve_pillar_deltas`, `dual_delta`, `theta`, `market_greeks`, `greeks()`,
+  `greek()`): `Reverse()` (default), `Forward(batch_size=)` or
+  `FiniteDifference(rel_step=, abs_step=, scheme=, batch_size=)`, all
+  returning the same pytree so modes compare by subtraction
+  (`valax.greeks.modes`; kernels `value_and_gradient`, `gradient`,
+  `hessian`). Forward and finite differences differentiate only the declared
+  entries; finite differences share the MC `key` (common random numbers).
+  `mode=None` keeps the previous behaviour, including theta's bump on PDE /
+  MC. Quote risk keeps its two routes (`quote_risk_adjoint`,
+  `quote_risk_autodiff`). Walkthrough:
+  [tutorial § 8](guide/tutorial-unified-pricing.md#choosing-how-to-differentiate-mode)
+- [ ] **Freeze the numerics before differentiating** — every mode should
+  differentiate the same function: build the input-dependent numerics once at
+  the base point and hold them across the stencil. The MC key is already an
+  explicit argument; still open: the PDE grid (finite differences through
+  `price()` rebuild it around each bumped input — the explicit grid of the
+  PDE item above) and the diffrax adjoint (`Forward()` raises through the
+  diffrax MC routes until `DirectAdjoint` can be chosen — with the Monte
+  Carlo second-order item below). The CRR tree has nothing to freeze
+- [ ] **Payoff smoothing as a shared layer** — today four places, three
+  conventions: the PDE cell average (`valax/pricing/pde/payoff_smoothing.py`,
+  short-rate recipes only; the equity recipes ignore `smooth_payoff`), the
+  Hull-White tree (importing the PDE kernels), MC sigmoid indicators (width on
+  `EquityBarrierOption`), and nothing on the CRR tree or the MC European.
+  Needs shared payoff primitives with two width sources kept distinct:
+  resolution-scaled (a numerical remedy, bias vanishing under refinement) and
+  fixed-width (a contract regularisation with a stated bias, needed for
+  pathwise second order)
 - [ ] **`greeks()` second order via `jax.hessian`** — `greeks()` / `greek()`
   take gamma, vanna and volga as three reverse-over-reverse calls; the risk
   layer already uses `jax.hessian`. One forward-over-reverse Hessian over
@@ -1544,6 +1574,89 @@ same kinks); interim routes are on the
   reverse with `DirectAdjoint` or an exact GBM sampler (`lax.scan`), plus a
   smoothed payoff or the likelihood-ratio estimator. See
   [Numerical Pitfalls 8](architecture/numerical-pitfalls.md#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink)
+- [ ] **Theta by autodiff on every engine** — `theta`'s default takes PDE /
+  MC theta by a one-day bump on the grounds that the time grid cannot be
+  differentiated; it can (`n_time` is static, `dt = T / n_time` is a float).
+  Measured with `mode=Reverse()`: European PDE −6.414132 (exact −6.414028;
+  the bump gives −6.417010), American PDE −2.237416 (bump −2.239735, central
+  FD at 1e-3·T −2.237349). Still blocking a default switch: (a) MC raises
+  ("t0 cannot be autodifferentiated") because the paths integrate over
+  `[0, T]` with save times built from `T` — simulate on `[0, 1]` with `T` in
+  the coefficients (`μT`, `σ√T`); (b) the PDE grid width scales with `√T`, so
+  expiry is a placement input of the PDE grid item above; (c) event dates
+  snapped to the time grid (`jnp.round(times / dt)` in the short-rate
+  recipes) are piecewise constant in `T` — needs event-aligned time grids.
+  Then autodiff becomes the default and the one-day bump a
+  `FiniteDifference` cross-check. Date-based trades need the valuation-time
+  leaf of [§ 5.9](#59-risk-over-the-input-pytrees)
+
+### 5.9 Risk Over the Input Pytrees
+
+A production risk engine reports thousands of risk factors, not a dozen named
+Greeks. Because `price(instrument, model, market)` is a pure function of
+pytrees, one reverse pass already yields the sensitivity to **every**
+differentiable leaf of its inputs (`market_gradient`, `market_risk`,
+`eqx.filter_grad` over `(market, model)`). The direction: make that gradient
+pytree the primary risk output, labelled by the leaves' paths, and treat named
+Greeks and trader-facing factors as views computed by a separate layer — so a
+new instrument, model or market object gets full risk with no new names.
+Differentiating a leaf that is not a risk factor is harmless (the reporting
+layer drops or maps it); differentiating a leaf that *must not* be
+differentiated is a bug, so that is declared where the field is defined.
+Correct autodiff on every engine ([§ 5.8](#58-autodiff-greeks-through-numerical-engines))
+is a prerequisite: with thousands of factors, finite differences (two prices
+per factor) are a cross-check, not a route.
+
+- [ ] **Non-differentiable fields declared at the field** — one convention for
+  every `eqx.Module`: hashable settings stay `eqx.field(static=True)`;
+  integer data (dates) is non-differentiable by dtype; *array* fields that
+  must not carry a gradient — numerical configuration such as the explicit
+  PDE grid of § 5.8, the first one — are marked in their field definition
+  (metadata read by one VALAX filter) and the code that reads them applies
+  `lax.stop_gradient`, so raw `jax.grad` is safe too. The sensitivity layer
+  excludes marked leaves by default (`valax.greeks.modes` `filter_spec`), and
+  a test walks the public modules so an unmarked numerical array fails
+- [ ] **Whole-input sensitivity in one call** — the gradient over
+  `(instrument, model, market)` together (contract, model and market
+  sensitivities from one pass), in every `mode=`, returned as the input
+  pytrees; `market_greeks` and the named accessors become views on it rather
+  than separate passes
+- [ ] **Sensitivities as a path-labelled factor table** — flatten any
+  gradient pytree with its key paths (`jax.tree_util.tree_flatten_with_path`)
+  into `(factor id, value)` rows, so every leaf is a risk factor with an
+  automatic identifier; sparse per trade through `declared_entries`; the same
+  layout as scenarios and VaR (`KeyedFactorLayout`, identifiers of
+  [Risk Factors § 1.2](risk-factors.md#12-factor-identifier-convention))
+  instead of a second flattening for Greeks
+- [ ] **Reporting layer: from raw leaves to trader factors** — composable
+  linear maps from the raw table to the factors a desk trades: buckets
+  (`BucketMap`), quotes (the chain adjoint), units (per bp, per vol point)
+  and coordinates (zero rates instead of discount factors), with factor
+  identities stable across days (tenor-defined, not dated, pillars; quote
+  identifiers). Names live here, not in the pricers
+- [ ] **Partial adjoint chains** — choose where a quote-risk sweep starts and
+  stops instead of always running end to end: stop at a level (risk to
+  calibrated curve or surface nodes rather than to their quotes), sweep a
+  sub-chain (only the model leg, or curves → vols with the model held
+  fixed), and return the intermediate cotangent at every level so one sweep
+  yields the whole Jacobian stack. Today `chain_adjoint` always sweeps to the
+  quotes and returns only the quote and fixed-input cotangents
+- [ ] **Valuation time as a differentiable leaf** — a float time shift `τ` on
+  `MarketState`, entering every year fraction from the reference date, so
+  theta is one more entry of the gradient for date-based trades too, with a
+  declared convention for what is held fixed as time passes (discount
+  factors or zero rates; vol by expiry date or by time to expiry). It gives
+  the instantaneous `∂V/∂t`, without the jumps at cash flows, fixings and
+  exercise dates; the one-day roll that includes them is the valuation-date
+  roll of [§ 4.4](#44-frtb-and-desk-risk-programme)
+- [ ] **Second order at scale** — a full Hessian over `M` factors is `M²`:
+  Hessian-vector products, bucket-diagonal and within-block cross gammas
+  (forward over reverse), with FRTB curvature kept as bump scenarios
+- [ ] **Book-level reverse pass** — the sensitivity of a book's total value
+  to every factor in one backward pass, and per-trade risk as a `vmap` of
+  sparse per-trade gradients; the portfolio-aggregation item of
+  [Remaining work § 1](#1-risk-engine-keyed-end-to-end-bar-portfolio-aggregation)
+  is its container
 
 ---
 
