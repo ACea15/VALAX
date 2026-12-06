@@ -78,14 +78,72 @@ bootstrapped from quotes, which is what you would do for real.
 
 ## 1. The contract
 
-Four nouns go in, one result comes out.
+Three nouns say *what* is priced, four arguments say *how*, and one result
+comes out.
+
+```python
+price(instrument, model, market, *,
+      method="auto", config=None, key=None, dynamic_config=None) -> PricingResult
+```
 
 | Argument | What it is | What it must **not** contain |
 |---|---|---|
 | `instrument` | Contract data — dates, strike, notional, conventions — plus static **market selectors** naming the curves/underlying *this trade* uses. | Market data. An instrument is data-only; it has no `.npv()`. |
 | `model` | Dynamics choice + calibrated parameters (`BlackScholesModel`, `HullWhiteModel`, `HestonModel`, …), or `None`. | Numerical settings. Those are `config`. |
 | `market` | A `MarketState`: a keyed `CurveGraph`, keyed vol surfaces, spots, dividends, fixings, credit/inflation/FX corners. | Contract or model parameters. |
-| `method` / `config` / `key` | *How* to compute: engine name, its numerical settings, and a PRNG key for Monte Carlo. | Anything that changes the trade's value. |
+| `method` / `config` | *How* to compute: the engine, and its static numerical settings (`PDEConfig`, `MCConfig`, `BinomialConfig`, …). | Anything that changes the trade's value. |
+| `key` / `dynamic_config` | *How* to compute, as data: the Monte Carlo PRNG key, and the engine's frozen numerical state — today the PDE grid (`PDEDynamicConfig`). | Anything that changes the trade's value. |
+
+### Three kinds of input: differentiated, static, dynamic
+
+The arguments differ in how JAX treats them, and that is what decides where a
+number belongs:
+
+| Kind | Arguments | Differentiated? | A new value… | Examples |
+|---|---|---|---|---|
+| **What is priced** | `instrument`, `model`, `market` | **Yes** — their float array leaves are the risk inputs ([§ 8](#8-sensitivities-through-the-same-call)) | is just new data | strike, expiry, `v0`, discount factors, spots, surface nodes |
+| **Static settings** | `method`, `config` | No | **recompiles** — it is hashed and specialises the graph | `n_spot`, `n_time`, scheme, `n_paths`, `n_steps` |
+| **Dynamic settings** | `key`, `dynamic_config` | **No**, by construction | is just new data — traced, batchable under `vmap` | PRNG key, a PDE grid |
+
+Two details of the first row. The three nouns may also carry fields that are
+*not* differentiated: static fields (`is_call`, day counts, curve and
+underlying ids), integer arrays (dates as ordinals), and `None` fields that
+`price()` fills from the market (`BlackScholesModel(vol=None)`). What is
+differentiated is their float array leaves, nothing else. And `config` is
+recorded on `PricingResult.config` and compared with `==`, which is why it
+must stay hashable: arrays go in `dynamic_config`, never in `config`.
+
+**Why a dynamic config exists.** Some numerics depend on the inputs: a PDE
+grid is centred on spot and sized by vol and expiry. Built inside every
+price, it moves when the market moves, so a bumped re-price is solved on a
+different grid and a finite difference measures the grid's move as well as
+the price's. `build_dynamic_config` builds the grid a route would build for
+itself; pass it back and the grid stays put while the market moves:
+
+```python
+from valax.core import build_dynamic_config
+
+pde = dict(method="pde", config=PDEConfig())
+frozen = build_dynamic_config(call, model, market, **pde)     # PDEDynamicConfig(grid=…)
+
+price(call, model, market, **pde, dynamic_config=frozen)      # 10.450648 — identical
+with_spot = lambda s: eqx.tree_at(lambda m: m.spots["_default_"], market, jnp.asarray(s))
+gamma = lambda dc: sum(w * float(price(call, model, with_spot(s), **pde, dynamic_config=dc))
+                       for w, s in ((1, 101.0), (-2, 100.0), (1, 99.0)))
+gamma(frozen), gamma(None)       # (0.018763, 0.017982) — closed form 0.018762
+```
+
+You rarely need to do this by hand: the sensitivity functions freeze the grid
+themselves whenever they re-price at moved inputs (`mode=Forward()` /
+`FiniteDifference()`, [§ 8](#choosing-how-to-differentiate-mode)), and
+autodiff never sees the grid move, because the grid builders detach the inputs
+that place it. Pass a `dynamic_config` yourself to hold one grid across a
+ladder or scenario set, or to price on a **tailored grid** (a node on the
+strike, nodes clustered near a barrier) — see the
+[PDE guide](pde.md#4-greeks-via-autodiff). Routes with nothing dynamic to
+freeze (analytic, lattice, the short-rate PDEs) refuse a `dynamic_config`
+rather than ignore it, and `build_dynamic_config` returns `None` for them;
+Monte Carlo's frozen state is its `key`.
 
 The return value is always a `PricingResult` — `price`, the `method` actually
 used, `stderr` (`None` for methods that have no sampling error), and optional
@@ -122,10 +180,13 @@ Three things are worth internalising now:
 
 !!! note "Where the boundary sits"
     `model` answers *how the world moves*; `market` answers *what the world is
-    right now*; `config` answers *how hard we compute*. When you cannot decide
-    where a number belongs, ask which of those three questions it answers — a
-    Heston `v0` is a model parameter, today's SPX level is market, the number
-    of MC paths is config.
+    right now*; `config` and `dynamic_config` answer *how hard we compute*.
+    When you cannot decide where a number belongs, ask which of those
+    questions it answers — a Heston `v0` is a model parameter, today's SPX
+    level is market, the number of MC paths is config, the PDE grid nodes are
+    dynamic config. Between the last two: a hashable setting known before
+    tracing is `config`; an array, or anything computed from the inputs, is
+    `dynamic_config`.
 
 !!! note "`price()` routes to the kernels; it does not replace them"
     Every route ends in a public kernel (`black_scholes_price`,

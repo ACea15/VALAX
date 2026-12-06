@@ -11,6 +11,7 @@ The registry is populated at import time by :mod:`valax.pricing.pde.recipes`.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable
 
 import equinox as eqx
@@ -95,10 +96,96 @@ def _format_available() -> str:
     return "\n".join(f"  ({i}, {m})" for i, m in recipes)
 
 
+def accepts_dynamic_config(recipe: Callable) -> bool:
+    """Whether a recipe takes a ``dynamic_config`` (a grid passed in)."""
+    return "dynamic_config" in inspect.signature(recipe).parameters
+
+
+def check_dynamic_config(recipe: Callable, dynamic_config: Any, what: str) -> None:
+    """Refuse a dynamic config a recipe would silently ignore.
+
+    Args:
+        recipe: The recipe that would run.
+        dynamic_config: The dynamic config passed, or ``None``.
+        what: The pair, for the error message.
+
+    Raises:
+        ValueError: If ``dynamic_config`` is given and the recipe builds its
+            own grid regardless.
+    """
+    if dynamic_config is not None and not accepts_dynamic_config(recipe):
+        raise ValueError(
+            f"The PDE recipe for {what} builds its own grid and takes no "
+            f"dynamic_config (the short-rate recipes are not migrated yet; "
+            f"roadmap § 5.8). Pass dynamic_config=None."
+        )
+
+
+# Grid builders: (instrument_cls, model_cls) -> builder returning the
+# PDEDynamicConfig the recipe would build itself. Populated by recipes.py.
+_GRID_BUILDERS: dict[tuple[type, type], Callable[..., Any]] = {}
+
+
+def register_grid(
+    instrument_cls: type,
+    model_cls: type,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorator: register the grid builder of a recipe.
+
+    The builder takes the recipe's keyword arguments (``instrument``,
+    ``model``, ``config`` and its market arguments) and returns the
+    :class:`~valax.pricing.pde.config.PDEDynamicConfig` the recipe builds
+    when given none, so that pricing with it at the same inputs reproduces
+    the price exactly.
+
+    Args:
+        instrument_cls: The instrument pytree class.
+        model_cls: The model pytree class.
+
+    Returns:
+        The decorator.
+    """
+    def decorator(builder: Callable[..., Any]) -> Callable[..., Any]:
+        _GRID_BUILDERS[(instrument_cls, model_cls)] = builder
+        return builder
+
+    return decorator
+
+
+def grid_builder(instrument_cls: type, model_cls: type) -> Callable[..., Any] | None:
+    """The registered grid builder of a pair, or ``None`` if it has none."""
+    return _GRID_BUILDERS.get((instrument_cls, model_cls))
+
+
+def pde_dynamic_config(
+    instrument: Any,
+    model: Any,
+    config: Any,
+    **market_args: Any,
+) -> Any:
+    """The dynamic config (grid) the pair's recipe would build at these inputs.
+
+    Args:
+        instrument: A VALAX instrument pytree.
+        model: A VALAX model pytree.
+        config: The recipe's static config.
+        **market_args: The recipe's market arguments (e.g. ``spot``).
+
+    Returns:
+        A :class:`~valax.pricing.pde.config.PDEDynamicConfig`, or ``None``
+        for a recipe that builds its own grid (nothing to freeze).
+    """
+    builder = grid_builder(type(instrument), type(model))
+    if builder is None:
+        return None
+    return builder(instrument=instrument, model=model, config=config, **market_args)
+
+
 def pde_price_dispatch(
     instrument: Any,
     model: Any,
     config: Any,
+    dynamic_config: Any = None,
     **market_args: Any,
 ) -> PDEResult:
     """Price an instrument/model combination via finite differences.
@@ -111,14 +198,17 @@ def pde_price_dispatch(
         model: A VALAX model pytree.
         config: A :class:`~valax.pricing.pde.config.PDEConfig` (or
             ``PDEConfig2D`` for 2-D recipes).
+        dynamic_config: A :class:`~valax.pricing.pde.config.PDEDynamicConfig`
+            (the grid to solve on), or ``None`` to build it from the inputs.
         **market_args: Recipe-specific arguments (e.g. ``spot``).
 
     Returns:
         A :class:`PDEResult`.
 
     Raises:
-        ValueError: If no recipe is registered for the instrument/model pair.
-            The message lists all currently-registered combinations.
+        ValueError: If no recipe is registered for the instrument/model pair
+            (the message lists all currently-registered combinations), or a
+            ``dynamic_config`` is given to a recipe that builds its own grid.
     """
     key_types = (type(instrument), type(model))
     recipe = _REGISTRY.get(key_types)
@@ -132,4 +222,8 @@ def pde_price_dispatch(
             f"taking (instrument, model, config, **market_args) and returning a "
             f"PDEResult.",
         )
+    what = f"({type(instrument).__name__}, {type(model).__name__})"
+    check_dynamic_config(recipe, dynamic_config, what)
+    if accepts_dynamic_config(recipe):
+        market_args = dict(market_args, dynamic_config=dynamic_config)
     return recipe(instrument=instrument, model=model, config=config, **market_args)

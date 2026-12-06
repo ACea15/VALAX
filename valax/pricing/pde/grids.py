@@ -15,6 +15,7 @@ read-off (:func:`read_off_2d`) that reuses the 1-D Hermite kernel per axis.
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array, lax
 from jaxtyping import Float
 
@@ -48,6 +49,66 @@ def boundary_coords(grid: Grid1D) -> tuple[Float[Array, ""], Float[Array, ""]]:
     return lo, hi
 
 
+def _concrete(x) -> bool:
+    """Whether ``x`` has a value now (not a tracer under ``jit`` / ``vmap``)."""
+    return not isinstance(x, jax.core.Tracer)
+
+
+def check_grid_1d(
+    grid: Grid1D,
+    *,
+    covers: tuple = (),
+    edge: tuple[str, Float[Array, ""]] | None = None,
+    name: str = "grid",
+) -> Grid1D:
+    """Validate a grid passed in rather than built, as far as values are known.
+
+    Checks run on concrete values only (before tracing, or on a grid closed
+    over as a constant); under ``jit`` a traced grid is the caller's
+    responsibility, like any traced input.
+
+    Args:
+        grid: The grid.
+        covers: Coordinates that must lie within the nodes (the read-off
+            points).
+        edge: ``("lower" | "upper", coordinate)``: a domain boundary that
+            must sit at ``coordinate`` (a barrier).
+        name: How to name the grid in error messages.
+
+    Returns:
+        ``grid``, unchanged.
+
+    Raises:
+        TypeError: If ``grid`` is not a :class:`Grid1D`.
+        ValueError: If the nodes are not strictly increasing, a covered
+            coordinate falls outside them, or the edge is misplaced.
+    """
+    if not isinstance(grid, Grid1D):
+        raise TypeError(f"{name} must be a Grid1D, got {type(grid).__name__}.")
+    if not _concrete(grid.nodes):
+        return grid
+    # NumPy, not jnp: inside a trace even jnp ops on constants make tracers.
+    nodes = np.asarray(grid.nodes)
+    if grid.n < 3 or not np.all(np.diff(nodes) > 0):
+        raise ValueError(f"{name} needs at least 3 strictly increasing nodes.")
+    for x in covers:
+        if _concrete(x) and not (nodes[0] <= float(x) <= nodes[-1]):
+            raise ValueError(
+                f"{name} spans [{nodes[0]:.6g}, {nodes[-1]:.6g}] and "
+                f"does not cover the read-off point {float(x):.6g}."
+            )
+    if edge is not None and _concrete(edge[1]):
+        side, x = edge
+        at = (nodes[0] - (nodes[1] - nodes[0]) if side == "lower"
+              else nodes[-1] + (nodes[-1] - nodes[-2]))
+        if abs(float(at) - float(x)) > 1e-9 * max(1.0, abs(float(x))):
+            raise ValueError(
+                f"{name}'s {side} boundary is at {float(at):.10g}, not at the "
+                f"barrier {float(x):.10g}: a barrier grid must end on the barrier."
+            )
+    return grid
+
+
 def uniform_log_spot_grid(
     spot: Float[Array, ""],
     vol: Float[Array, ""],
@@ -72,9 +133,19 @@ def uniform_log_spot_grid(
     but identically-zero pointwise gamma. Detaching leaves the only
     differentiable spot dependence in the read-off query ``ln(spot)``, so
     autodiff recovers ``delta = V_g' / S`` and ``gamma = (V_g'' - V_g') / S^2``
-    directly (paired with the curvature-carrying :func:`read_off_1d`). ``vol``
-    and ``expiry`` are intentionally left differentiable so vega/theta still
-    capture the grid-width dependence.
+    directly (paired with the curvature-carrying :func:`read_off_1d`).
+
+    **Vol and expiry are detached too**, for the same reason one order up: the
+    grid width ``half_width * vol * sqrt(expiry)`` would otherwise slide the
+    nodes past the strike as vol or expiry moves, and the price would carry a
+    wiggle of one node crossing's period that autodiff differentiates exactly
+    (volga −22.6 against an exact 114.5 at spot 70, 300 × 200, before the
+    detachment; 114.516 after). Vol and expiry stay live in the operator, the
+    boundary and the time stepping, which is where the price depends on them.
+    Detaching changes derivatives only: the nodes, and so the prices, are
+    unchanged. A bumped re-price still rebuilds the grid at the bumped input;
+    to hold it fixed across bumps, pass a grid built once
+    (:class:`~valax.pricing.pde.config.PDEDynamicConfig`).
 
     Args:
         spot: Current spot price.
@@ -87,7 +158,7 @@ def uniform_log_spot_grid(
         A :class:`Grid1D` of ``n`` interior log-spot nodes.
     """
     x_center = jnp.log(lax.stop_gradient(spot))
-    x_width = half_width * vol * jnp.sqrt(expiry)
+    x_width = half_width * lax.stop_gradient(vol) * jnp.sqrt(lax.stop_gradient(expiry))
     x_min = x_center - x_width
     x_max = x_center + x_width
     dx = (x_max - x_min) / (n + 1)

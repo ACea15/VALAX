@@ -14,6 +14,8 @@ import enum
 
 import equinox as eqx
 
+from valax.pricing.pde.grids import Grid1D, Grid2D
+
 
 class Scheme(enum.Enum):
     """Time-stepping / operator-splitting scheme.
@@ -133,3 +135,32 @@ class PDEConfig2D(eqx.Module):
     theta: float = eqx.field(static=True, default=0.5)
     rannacher_steps: int = eqx.field(static=True, default=2)
     smooth_payoff: bool = eqx.field(static=True, default=True)
+
+
+class PDEDynamicConfig(eqx.Module):
+    """The dynamic numerical state of a PDE price: the grid it is solved on.
+
+    :class:`PDEConfig` holds the *static* settings (sizes, scheme), which
+    specialise the compiled graph and are compared and hashed. A grid is an
+    array, so it cannot live there; it travels separately, as a traced,
+    never-differentiated input — ``price(..., dynamic_config=...)``. Pass one
+    to hold the grid fixed across bumped re-prices (finite differences,
+    ladders), or to price on a tailored grid (a node on the strike, nodes
+    clustered near a barrier). Build the grid a route would build itself with
+    :func:`~valax.core.pricing.build_dynamic_config`; at the inputs it was
+    built at, pricing with it reproduces the price without it exactly.
+
+    Attributes:
+        grid: The grid the recipe solves on — a
+            :class:`~valax.pricing.pde.grids.Grid1D` (log-spot for the
+            equity recipes, linear between the barrier and the far edge for
+            barriers) or a :class:`~valax.pricing.pde.grids.Grid2D`
+            (log-spot × variance for Heston). ``None``: built from the
+            inputs.
+        vanilla_grid: The grid of a knock-in barrier's vanilla leg (priced
+            by in/out parity as vanilla minus knock-out). ``None``: built
+            from the inputs.
+    """
+
+    grid: Grid1D | Grid2D | None = None
+    vanilla_grid: Grid1D | None = None

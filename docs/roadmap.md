@@ -15,7 +15,7 @@ This roadmap organizes every missing piece into prioritized tiers. Each tier unl
 | **Instruments** | **Priced:** `EuropeanOption`, `AmericanOption`, `EquityBarrierOption`, `AsianOption`, `LookbackOption`, `VarianceSwap`, `DigitalOption`, `SpreadOption`, `WorstOfBasketOption`; `ZeroCouponBond`, `FixedRateBond`, `FloatingRateBond`, `CallableBond`, `PuttableBond`; `Caplet`, `Cap`, `InterestRateSwap`, `Swaption`, `BermudanSwaption`, `OISSwap`, `CrossCurrencySwap`, `TotalReturnSwap`, `CMSSwap`, `CMSSpreadSwap`, `CMSCapFloor`, `RangeAccrual`; `ZeroCouponInflationSwap`, `YearOnYearInflationSwap`, `InflationCapFloor`; `FXForward`, `FXVanillaOption`; `FixedLeg`, `FloatingLeg`, `MultiLegSwap` — the leg representation, carrying compounding conventions, an amortising notional and a curve descriptor **per leg** ([Tier 1.4](#14-trade-representation-and-cashflow-engine)). **Pytree defined, pricer on the roadmap:** `ConvertibleBond`, `CompoundOption`, `ChooserOption`, `Autocallable`, `Cliquet`, `FXBarrierOption`, `QuantoOption`, `TARF`, `FXSwap`, `CDS`, `CDOTranche` |
 | **Models** | Black-Scholes, **Heston (MC + Fang-Oosterlee COS semi-analytic)**, SABR (analytic + MC), LMM (MC with PCA factors), **Hull-White (analytic ZCB, trinomial tree, MC, PDE)**, **G2++ (two-factor Gaussian; MC + PDE)**, **Cheyette (quasi-Gaussian 1F/2F skew; MC + PDE)** — all three short-rate models with constant or piecewise-constant σ(t), **Local Volatility (Dupire from SVI/SABR/Grid surfaces; MC + PDE)**, **SLV (Heston × leverage; MC)**, **Multi-asset GBM (correlated)** |
 | **Pricing** | Black-Scholes, Black-76, Bachelier, SABR analytic; **Heston Fang-Oosterlee COS**; **Dupire local vol (Gatheral IV-space)**; Monte Carlo (GBM, Heston, SABR, Local Vol, **SLV**, **multi-asset GBM**, LMM, **Hull-White**, **G2++**, **Cheyette**); Crank-Nicolson 1-D PDE; **2-D ADI PDE (Heston)**; **short-rate PDE (Hull-White, G2++, Cheyette)**; CRR binomial tree; Hull-White trinomial tree |
-| **Greeks** | 1st order (delta, vega, rho) and 2nd order (gamma, vanna, volga) via autodiff; key-rate durations via curve pytree differentiation; `mode=` on every sensitivity function — reverse (default), forward or finite differences, same pytree back. **Known defects (open):** PDE volga, CRR-tree gamma / vanna / volga and Monte Carlo gamma / vanna / volga by autodiff are wrong ([§ 5.8](#58-autodiff-greeks-through-numerical-engines)) |
+| **Greeks** | 1st order (delta, vega, rho) and 2nd order (gamma, vanna, volga) via autodiff; key-rate durations via curve pytree differentiation; `mode=` on every sensitivity function — reverse (default), forward or finite differences, same pytree back; the equity PDE grid held fixed for bumps (`dynamic_config`). **Known defects (open):** CRR-tree gamma / vanna / volga and Monte Carlo gamma / vanna / volga by autodiff are wrong; short-rate PDE grids still move with σ ([§ 5.8](#58-autodiff-greeks-through-numerical-engines)) |
 | **Curves** | `DiscountCurve` with log-linear interpolation, flat extrapolation (the only interpolation mode shipped). Keyed multi-curve container `CurveGraph` / `CurveSpec`; joint multi-curve Newton bootstrap `bootstrap_curve_graph` over 11 quote types, returning a `CalibrationResult` (traceable convergence, repricing residuals, `condition_number()`; fitted quotes via `fitted_curve_quotes`); market-quote sensitivity `quote_jacobian` via implicit differentiation; `SurvivalCurve`, `InflationCurve`, `FixingHistory`, pluggable futures-convexity hooks |
 | **Dates** | Act/360, Act/365, **Act/Act (ISDA, exact)**, 30/360, **Bus/252**; ordinal-based date arithmetic; schedule generation with day-of-month preservation, end-of-month rolls and short/long front/back **stubs**, returning `(accrual_start, accrual_end, payment_dates)`; **accrued interest and clean/dirty prices**; **business-day calendars and adjustment** for TARGET, SOFR/SIFMA, NYSE, London, Tokyo and Brazil, with union/intersection for cross-currency ([Tier 1.3](#13-business-calendars-and-holiday-schedules)). Adjustment is opt-in — the default convention remains `"unadjusted"` |
 | **Calibration** | SABR, Heston, **Hull-White, G2++, Cheyette (1F/2F)**, and **SLV leverage** calibration with LM / BFGS / Optax solvers; parameter constraint transforms. Curve bootstrap (sequential, simultaneous, joint `CurveGraph`) with implicit-diff quote Jacobian; survival curves from CDS spreads via the closed-form credit-triangle approximation (*not* a repricing bootstrap — see [3.4](#34-credit-derivatives)); SABR / SVI vol surfaces, **swaption cube, optionlet surface** |
@@ -1498,37 +1498,50 @@ reduction today (engine notes: [Monte Carlo § 8](guide/monte-carlo.md#8-varianc
 
 ### 5.8 Autodiff Greeks Through Numerical Engines
 
-Some Greeks taken by autodiff through the PDE, the CRR tree and Monte Carlo
-are wrong today. Each is diagnosed (autodiff is exact for the function as
-written; the function is not smooth) and measured in
+Some Greeks taken by autodiff through the CRR tree and Monte Carlo (and,
+until 2026-12, the PDE) are wrong today. Each is diagnosed (autodiff is exact
+for the function as written; the function is not smooth) and measured in
 [Greeks § 6.4](theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences),
-whose self-checks pin the current behaviour so a fix has to update the page.
+whose self-checks pin the current behaviour so a fix has to update the page,
+and cell by cell in
+[Greeks § 6.5](theory/greeks.md#65-which-greeks-to-trust-per-engine).
 Bumping is affected too (bumped re-prices move the same grids, and see the
 same kinks); interim routes are on the
 [Greeks page](theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences).
 
-- [ ] **PDE: hold the grid constant while differentiating** —
-  `uniform_log_spot_grid` builds the grid inside the priced function from
-  spot (detached for autodiff only) and vol (live), so nodes cross the strike
-  as vol moves (volga wrong) and a bumped re-price re-centres the grid
-  (bumped gamma converges to zero). Decided design
-  ([JAX Patterns § 7.3](architecture/jax-patterns.md#73-which-to-use)):
-  `stop_gradient` on every placement input inside the grid builder; pricers
-  accept an explicit grid; finite differences and ladders pass the grid built
-  at the base point. A constant grid measured volga within 0.02%, vega within
-  0.005%, and finite differences that converge to the autodiff value.
-  Blocker: reconcile with
-  the [PDE design note](architecture/pde-design.md#read-off-grid-detachment-and-second-order-greeks-gamma)
-  that detaching vol regresses vega. See
-  [Numerical Pitfalls 7](architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)
+- [x] **PDE: hold the grid constant while differentiating (equity
+  recipes)** — `uniform_log_spot_grid` and the barrier recipe detach every
+  input that places the grid (spot, vol, expiry), so autodiff never sees it
+  move: volga at spot 70 is 114.516 (was −22.6; exact 114.539), vega 8.618
+  (was 8.660; exact 8.619), prices bit-identical. For bumps the grid is an
+  input: `price(..., dynamic_config=PDEDynamicConfig(grid=...))` and
+  `pde_price(..., grid=)`, built at a base point by
+  `valax.core.build_dynamic_config` from each recipe's registered builder
+  (`valax.pricing.pde.register_grid`; Black-Scholes European, American,
+  digital, barrier with its knock-in vanilla leg, local vol, Heston 2-D), or
+  tailored (validated before tracing). The grid is dynamic data, not part of
+  the static `PDEConfig` (configs are hashed and compared). The "detaching vol
+  regresses vega" claim of the design note had no evidence and is corrected.
+  Gates: `tests/test_pde/test_dynamic_config.py`,
+  `tests/test_pde/test_grids.py`, the "PDE, frozen grid" row of
+  [Greeks § 6.5](theory/greeks.md#65-which-greeks-to-trust-per-engine).
+  See [Numerical Pitfalls 7](architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)
+- [ ] **PDE: the short-rate grids** — the Hull-White, G2++ and Cheyette
+  recipes size `centred_state_grid` from the model's σ (and the exact-`y`
+  Cheyette grid from `ybar`) inside the solve, detach nothing, and refuse a
+  passed grid. Same split as the equity recipes (detach in the builder,
+  register a grid builder, accept `dynamic_config`), after measuring with
+  `derivative_study`: their payoff smoothing may already tame the move, and
+  their gradients feed calibration and quote-risk chains
 - [ ] **Tree Greeks** — CRR (`binomial_price`) autodiff gamma is exactly
   zero and delta converges like $1/\sqrt{n}$, because nodes move with spot
   and vol. Options: a lattice on `stop_gradient(spot)` with an interpolated
   read-off, a smoothed terminal payoff, or documented bump-only Greeks. Same
   entry 7
-- [ ] **Audit other meshes sized by a differentiated input** — barrier PDE
-  half-width (∝ model vol), `centred_state_grid` for the short-rate PDEs,
-  Hull-White tree spacing $\Delta x = \sigma\sqrt{3\,\Delta t}$ (bucketed vega)
+- [ ] **Audit other meshes sized by a differentiated input** —
+  `centred_state_grid` for the short-rate PDEs (item above), Hull-White tree
+  spacing $\Delta x = \sigma\sqrt{3\,\Delta t}$ (bucketed vega); the barrier
+  PDE half-width is detached with the equity recipes
 - [x] **Sensitivity modes over `price()`** — `mode=` on every sensitivity
   function (`market_risk`, `market_gradient`, `model_gradient`, `spot_delta`,
   `curve_pillar_deltas`, `dual_delta`, `theta`, `market_greeks`, `greeks()`,
@@ -1542,14 +1555,20 @@ same kinks); interim routes are on the
   MC. Quote risk keeps its two routes (`quote_risk_adjoint`,
   `quote_risk_autodiff`). Walkthrough:
   [tutorial § 8](guide/tutorial-unified-pricing.md#choosing-how-to-differentiate-mode)
-- [ ] **Freeze the numerics before differentiating** — every mode should
-  differentiate the same function: build the input-dependent numerics once at
-  the base point and hold them across the stencil. The MC key is already an
-  explicit argument; still open: the PDE grid (finite differences through
-  `price()` rebuild it around each bumped input — the explicit grid of the
-  PDE item above) and the diffrax adjoint (`Forward()` raises through the
-  diffrax MC routes until `DirectAdjoint` can be chosen — with the Monte
-  Carlo second-order item below). The CRR tree has nothing to freeze
+- [x] **Freeze the numerics before differentiating: the PDE grid** — the
+  sensitivity functions take `dynamic_config=`, and for the modes that
+  re-price at moved inputs (`Forward`, `FiniteDifference`) build the route's
+  own (`build_dynamic_config`) once at the base point and pass it to every
+  price, so every mode differentiates the same function: PDE delta by
+  central difference now equals autodiff to 5e-9 (2e-5 apart before), theta
+  by `Forward` / `FiniteDifference` equals `Reverse`. The MC key was already
+  explicit (common random numbers); `price()` documents the three kinds of
+  input — differentiated, static, dynamic
+  ([tutorial § 1](guide/tutorial-unified-pricing.md#three-kinds-of-input-differentiated-static-dynamic))
+- [ ] **Freeze the numerics: the diffrax adjoint** — `Forward()` raises
+  through the diffrax MC routes until `DirectAdjoint` can be chosen, as
+  dynamic config of the MC routes (with the Monte Carlo second-order item
+  below). The CRR tree has nothing to freeze
 - [ ] **Payoff smoothing as a shared layer** — today four places, three
   conventions: the PDE cell average (`valax/pricing/pde/payoff_smoothing.py`,
   short-rate recipes only; the equity recipes ignore `smooth_payoff`), the
@@ -1578,13 +1597,14 @@ same kinks); interim routes are on the
 - [ ] **Theta by autodiff on every engine** — `theta`'s default takes PDE /
   MC theta by a one-day bump on the grounds that the time grid cannot be
   differentiated; it can (`n_time` is static, `dt = T / n_time` is a float).
-  Measured with `mode=Reverse()`: European PDE −6.414132 (exact −6.414028;
-  the bump gives −6.417010), American PDE −2.237416 (bump −2.239735, central
-  FD at 1e-3·T −2.237349). Still blocking a default switch: (a) MC raises
+  Measured with `mode=Reverse()`: European PDE −6.414073 since the grid
+  detaches expiry (−6.414132 before; exact −6.414028; the bump gives
+  −6.417010), American PDE −2.237416 before the detachment (bump −2.239735,
+  central FD at 1e-3·T −2.237349). Still blocking a default switch: (a) MC raises
   ("t0 cannot be autodifferentiated") because the paths integrate over
   `[0, T]` with save times built from `T` — simulate on `[0, 1]` with `T` in
-  the coefficients (`μT`, `σ√T`); (b) the PDE grid width scales with `√T`, so
-  expiry is a placement input of the PDE grid item above; (c) event dates
+  the coefficients (`μT`, `σ√T`); (b) done: the equity PDE grid detaches
+  expiry; (c) event dates
   snapped to the time grid (`jnp.round(times / dt)` in the short-rate
   recipes) are piecewise constant in `T` — needs event-aligned time grids.
   Then autodiff becomes the default and the one-day bump a
@@ -1608,15 +1628,22 @@ Correct autodiff on every engine ([§ 5.8](#58-autodiff-greeks-through-numerical
 is a prerequisite: with thousands of factors, finite differences (two prices
 per factor) are a cross-check, not a route.
 
-- [ ] **Non-differentiable fields declared at the field** — one convention for
-  every `eqx.Module`: hashable settings stay `eqx.field(static=True)`;
-  integer data (dates) is non-differentiable by dtype; *array* fields that
-  must not carry a gradient — numerical configuration such as the explicit
-  PDE grid of § 5.8, the first one — are marked in their field definition
-  (metadata read by one VALAX filter) and the code that reads them applies
-  `lax.stop_gradient`, so raw `jax.grad` is safe too. The sensitivity layer
-  excludes marked leaves by default (`valax.greeks.modes` `filter_spec`), and
-  a test walks the public modules so an unmarked numerical array fails
+- [ ] **Coordinate arrays in market and model objects (explore later)** —
+  float array leaves that place a market object rather than value it (surface
+  `strikes` / `expiries` / `tenors`, leverage `log_moneyness_grid` /
+  `time_grid`, piecewise-σ `volatility_times`) are differentiated like any
+  other leaf: reverse mode reports ∂price/∂(a node's strike), and a
+  `FiniteDifference` `market_risk` bumps them along with the declared
+  surface. Accepted for now — a derivative with respect to a coordinate is a
+  well-defined sensitivity, and the reporting layer can drop it. Explore:
+  measure what a bumped coordinate does where it feeds a bucket lookup
+  (`bucket_index`) or an interpolation axis, and whether these leaves should
+  be marked in their field definition so `FiniteDifference` skips them.
+  `eqx.field(static=True)` is not the tool: arrays are unhashable, a static
+  value is part of the compilation key, and these objects are built,
+  calibrated and batched under `jit`. Numerical configuration (the explicit
+  PDE grid of § 5.8) needs no marker: it lives on the engine config, which
+  the sensitivity layer never differentiates
 - [ ] **Whole-input sensitivity in one call** — the gradient over
   `(instrument, model, market)` together (contract, model and market
   sensitivities from one pass), in every `mode=`, returned as the input

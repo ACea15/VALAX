@@ -16,7 +16,12 @@ from valax.models.black_scholes import BlackScholesModel
 from valax.pricing.pde.boundary import bs_european_boundary
 from valax.pricing.pde.coefficients import bs_operator
 from valax.pricing.pde.config import PDEConfig
-from valax.pricing.pde.grids import read_off_1d, uniform_log_spot_grid
+from valax.pricing.pde.grids import (
+    Grid1D,
+    check_grid_1d,
+    read_off_1d,
+    uniform_log_spot_grid,
+)
 from valax.pricing.pde.schemes import solve_backward_1d, theta_for_scheme
 from valax.pricing.pde.terminal import vanilla_terminal
 
@@ -28,6 +33,7 @@ def pde_price(
     rate: Float[Array, ""],
     dividend: Float[Array, ""],
     config: PDEConfig = PDEConfig(),
+    grid: Grid1D | None = None,
 ) -> Float[Array, ""]:
     """Price a European option via Crank-Nicolson finite differences.
 
@@ -38,14 +44,21 @@ def pde_price(
         rate: Risk-free rate.
         dividend: Continuous dividend yield.
         config: FD grid configuration.
+        grid: The log-spot grid to solve on, built once (e.g.
+            ``uniform_log_spot_grid`` at a base point) to hold it fixed across
+            bumped re-prices, or a tailored grid. ``None`` builds it from
+            ``spot``, ``vol`` and the expiry, as ``config`` says.
 
     Returns:
         Option price.
     """
     model = BlackScholesModel(vol=vol, rate=rate, dividend=dividend)
-    grid = uniform_log_spot_grid(
-        spot, vol, option.expiry, n=config.n_spot, half_width=config.spot_range
-    )
+    if grid is None:
+        grid = uniform_log_spot_grid(
+            spot, vol, option.expiry, n=config.n_spot, half_width=config.spot_range
+        )
+    else:
+        check_grid_1d(grid, covers=(jnp.log(spot),))
     operator = bs_operator(model, grid)
     boundary = bs_european_boundary(
         grid, option.strike, rate, dividend, option.is_call

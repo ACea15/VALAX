@@ -8,6 +8,7 @@ derivative w.r.t. the query is non-zero (this is what enables PDE gamma).
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from valax.pricing.pde.grids import (
     Grid1D,
@@ -83,6 +84,23 @@ def test_log_spot_grid_detaches_spot_but_keeps_center():
     assert abs(float(center(spot)) - float(jnp.log(spot))) < 0.05
     # Backward: node positions do NOT co-move with spot under autodiff.
     assert float(jax.grad(center)(spot)) == 0.0
+
+
+def test_log_spot_grid_detaches_vol_and_expiry_but_keeps_width():
+    """No node moves with vol or expiry under autodiff; the width is unchanged.
+
+    A width that moved with vol slid the nodes past the strike and made PDE
+    volga wrong away from the money (−22.6 vs 114.5 at spot 70).
+    """
+    spot = jnp.array(100.0)
+    nodes = lambda v, t: uniform_log_spot_grid(spot, v, t, n=8, half_width=4.0).nodes
+    vol, expiry = jnp.array(0.2), jnp.array(1.5)
+    assert np.all(np.asarray(jax.jacfwd(nodes, argnums=0)(vol, expiry)) == 0.0)
+    assert np.all(np.asarray(jax.jacfwd(nodes, argnums=1)(vol, expiry)) == 0.0)
+    g = nodes(vol, expiry)
+    # 8 interior nodes of a [-w, w] domain span 7/9 of 2w, w = 4 * vol * sqrt(T).
+    np.testing.assert_allclose(float(g[-1] - g[0]), 2 * 4.0 * 0.2 * np.sqrt(1.5) * 7 / 9,
+                               rtol=1e-12)
 
 
 # ── Non-uniform (sinh-concentrated) grids ────────────────────────────

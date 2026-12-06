@@ -23,10 +23,11 @@ result.price, result.method                    # 10.4506, "analytic"
 
 Growth happens in the **dispatch**, never in the signature: new methods
 and new `(instrument, model)` pairs register; `price`'s parameters do not
-change. What the four arguments own, why single-curve trades need zero
-configuration, and how `model=None` covers curve-discounted instruments are
-walked through in
-[the tutorial](../guide/tutorial-unified-pricing.md#1-the-contract).
+change. What each argument owns — the three differentiated nouns, the static
+`method` / `config`, and the dynamic, never-differentiated `key` /
+`dynamic_config` — why single-curve trades need zero configuration, and how
+`model=None` covers curve-discounted instruments are walked through in
+[the tutorial](../guide/tutorial-unified-pricing.md#three-kinds-of-input-differentiated-static-dynamic).
 
 ### Method selection
 
@@ -61,6 +62,15 @@ methods each instrument reaches, per model, is the coverage matrix's
 ::: valax.core.set_default_config
 
 ::: valax.core.CONFIGLESS_METHODS
+
+### Dynamic configs
+
+The dynamic numerical state a route builds from its inputs (the PDE grid),
+built once at a base point so it can be held fixed while the market moves.
+The type for the PDE routes is
+[`PDEDynamicConfig`](pricing.md#valax.pricing.pde.PDEDynamicConfig).
+
+::: valax.core.build_dynamic_config
 
 ::: valax.core.policy
     options:

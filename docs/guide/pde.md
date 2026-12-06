@@ -83,30 +83,60 @@ gamma = jax.grad(jax.grad(lambda s: pde_price(option, s, vol, rate, div, config)
     [PDE design doc](../architecture/pde-design.md#read-off-grid-detachment-and-second-order-greeks-gamma)
     for the full derivation ($\Gamma = (V_g'' - V_g')/S^2$).
 
-!!! warning "Known defect: the grid moves with the inputs, so volga (and bumped gamma) are wrong"
+### The grid is not differentiated, and can be held fixed
 
-    `pde_price` builds its grid inside the priced function, centred on spot
-    with a width proportional to vol. As vol moves, nodes slide past the
-    strike, and the price carries a small wiggle that autodiff differentiates
-    exactly. For a one-year call (strike 100, 20% vol, 3% rate) at spot 70,
-    volga by autodiff is −22.6 against a closed form of 114.5, and a finer
-    grid does not help; at spot 100 it is right. A bumped re-price rebuilds
-    the grid too, so a finite difference shrunk until it converges gives
-    −22.6 as well. A 1-vol-point bump gives 113.8, but as an average over node
-    crossings, not a converged derivative.
+The grid is a numerical scaffold, so nothing that only *places* it is
+differentiated. The equity grid builders apply `lax.stop_gradient` to spot
+(the centre), vol and expiry (the width); those inputs stay live in the
+operator, the boundaries, the time stepping and the read-off, where the price
+really depends on them. Before vol and expiry were detached, nodes slid past
+the strike as vol moved and autodiff differentiated the resulting wiggle: at
+spot 70 (one-year call, strike 100, 20% vol, 3% rate, 300 × 200) volga was
+−22.6 against an exact 114.5, and refining the grid did not help. It is now
+114.516 (114.533 on 600 × 400), and vega improved too (8.6595 → 8.6183,
+exact 8.6187). Detaching changes no price.
 
-    The grid also re-centres on a bumped spot (`stop_gradient` only shields
-    autodiff), so **bumped gamma converges to zero** for bumps below about
-    one cell; autodiff delta, gamma, vega and vanna are within 1% of the closed
-    form. Until it is fixed, take PDE Greeks by autodiff except volga, and get
-    volga, or any bumped Greek, from a grid built once and held constant:
-    compose `uniform_log_spot_grid` and `solve_backward_1d` directly, as
-    `examples/pitfalls/04_moving_mesh_breaks_the_derivative.py` does (volga
-    within 0.02%). Measured in
-    [Greeks § 6.4](../theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences);
-    written up, with the convergence studies and the open question about the
-    [PDE design doc](../architecture/pde-design.md)'s vega note, as
-    [Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input).
+`stop_gradient` fixes autodiff only: a **bumped** re-price still builds its
+grid at the bumped input, so a finite difference measures the grid's move as
+well as the price's (bumped gamma collapses towards zero as the bump
+shrinks). To bump, hold the grid fixed by passing it in — to the kernel as
+`grid=`, through `price()` as a `dynamic_config`:
+
+```python
+from valax.core import build_dynamic_config, price
+from valax.pricing.pde import PDEDynamicConfig
+from valax.pricing.pde.grids import Grid1D
+
+# Kernel: build the grid once at the base point, reuse it for every bump.
+grid = uniform_log_spot_grid(spot, vol, option.expiry, n=config.n_spot,
+                             half_width=config.spot_range)
+bumped = pde_price(option, spot + h, vol, rate, div, config, grid=grid)
+
+# price(): the grid the route would build at this market, held fixed.
+frozen = build_dynamic_config(option, model, market, method="pde", config=config)
+price(option, model, bumped_market, method="pde", config=config, dynamic_config=frozen)
+
+# Or a tailored grid: any increasing nodes covering the spot (here ln K is a node).
+nodes = jnp.log(100.0) + (8 * 0.2 / 300) * jnp.arange(-150, 150)
+price(option, model, market, method="pde", config=config,
+      dynamic_config=PDEDynamicConfig(grid=Grid1D(nodes=nodes, n=300)))
+```
+
+At its base point a frozen grid reproduces the price bit for bit, and bumps on
+it converge to the autodiff Greeks. The sensitivity functions do this for you
+when they re-price at moved inputs (`mode=Forward()` / `FiniteDifference()`),
+so every mode differentiates the same function. A passed grid is checked
+before tracing: increasing nodes, the read-off point covered, a barrier grid
+ending on the barrier, a 2-D grid for Heston. Why the grid is a dynamic input
+rather than part of `PDEConfig`:
+[tutorial § 1](tutorial-unified-pricing.md#three-kinds-of-input-differentiated-static-dynamic).
+The short-rate recipes (Hull-White, G2++, Cheyette) still size their grid from
+the model and do not take one yet
+([roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)).
+Every Greek, by autodiff and by converged bump, with the grid per price and
+frozen: [Greeks § 6.5](../theory/greeks.md#65-which-greeks-to-trust-per-engine);
+the history of the defect:
+[Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input).
 
 ### Where each input enters, and what its derivative costs
 
@@ -185,10 +215,11 @@ So the mode follows the shape of the question: many spots and one coefficient
 favour forward mode; one price and many coefficients (a bucketed local-vol
 vega) favour reverse mode; second order is forward over reverse
 ([JAX Patterns § 8](../architecture/jax-patterns.md#8-second-derivatives-forward-over-reverse)).
-The split relies on the grid not moving with any input. `pde_price` rebuilds
-its grid from spot and vol on every call, so a ladder through it solves once
-per spot, and its volga is wrong (warning above); the grid design that fixes
-both is [JAX Patterns § 7.3](../architecture/jax-patterns.md#73-which-to-use).
+The split relies on the grid not moving with any input. `pde_price` without
+`grid=` builds its grid around the spot of each call, so a ladder through it
+solves once per spot; pass one grid (`grid=`, or a `dynamic_config` through
+`price()`) to solve once for the whole ladder
+([JAX Patterns § 7.3](../architecture/jax-patterns.md#73-which-to-use)).
 
 Spot Greeks are the read-off's derivatives, so their accuracy is the
 interpolant's. Delta is within 3.5e-5 everywhere above. Gamma has a median

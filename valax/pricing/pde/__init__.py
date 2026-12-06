@@ -1,11 +1,19 @@
 """Finite difference PDE solvers."""
 
 from valax.pricing.pde.solvers import pde_price
-from valax.pricing.pde.config import PDEConfig, PDEConfig2D, Scheme, Exercise
+from valax.pricing.pde.config import (
+    PDEConfig,
+    PDEConfig2D,
+    PDEDynamicConfig,
+    Scheme,
+    Exercise,
+)
 from valax.pricing.pde.dispatch import (
     PDEResult,
+    pde_dynamic_config,
     pde_price_dispatch,
     register,
+    register_grid,
     registered_recipes,
 )
 

@@ -25,6 +25,9 @@ closed form that counts as ``ok``):
 * closed form — one level; ``ref_rtol=1e-8`` (``bump_rtol=1e-4``: the
   bump's own truncation and round-off).
 * PDE (``pde_price``, Crank-Nicolson) — 300×200 → 600×400; ``ref_rtol=1e-2``.
+  Twice: with the grid each price builds for itself, and on the grid built
+  at the base point and held fixed for every bump (``grid=``, what
+  ``build_dynamic_config`` gives through ``price()``).
 * CRR tree (``binomial_price``) — 400 → 800 steps; ``ref_rtol=1e-2``.
 * Monte Carlo (``mc_price``, GBM through diffrax, fixed key) — 10k → 40k
   paths, 25 steps, decade bump steps; ``ref_rtol=5e-2`` (sampling error and
@@ -34,6 +37,7 @@ closed form that counts as ``ok``):
 from __future__ import annotations
 
 import csv
+import functools
 import math
 import os
 from pathlib import Path
@@ -50,6 +54,7 @@ from valax.pricing.analytic.black_scholes import black_scholes_price
 from valax.pricing.lattice.binomial import BinomialConfig, binomial_price
 from valax.pricing.mc.engine import MCConfig, mc_price
 from valax.pricing.pde.config import PDEConfig
+from valax.pricing.pde.grids import uniform_log_spot_grid
 from valax.pricing.pde.solvers import pde_price
 
 jax.config.update("jax_enable_x64", True)
@@ -76,6 +81,22 @@ def _pde(config):
     return lambda x: pde_price(_option(x[2]), x[0], x[1], R, Q, config)
 
 
+@functools.lru_cache(maxsize=None)
+def _pde_frozen(spot: float) -> list:
+    """The PDE at both resolutions, each on the grid ``pde_price`` builds at
+    the base point (spot, VOL, EXPIRY), held fixed for every bump.
+
+    Cached per spot so every Greek of a spot reuses the same compilations.
+    """
+    levels = []
+    for config in (PDEConfig(n_spot=300, n_time=200), PDEConfig(n_spot=600, n_time=400)):
+        grid = uniform_log_spot_grid(jnp.asarray(spot), jnp.asarray(VOL), jnp.asarray(EXPIRY),
+                                     n=config.n_spot, half_width=config.spot_range)
+        levels.append(lambda x, c=config, g=grid:
+                      pde_price(_option(x[2]), x[0], x[1], R, Q, c, grid=g))
+    return levels
+
+
 def _tree(n_steps):
     return lambda x: binomial_price(_option(x[2]), x[0], x[1], R, Q,
                                     BinomialConfig(n_steps=n_steps))
@@ -88,12 +109,14 @@ def _mc(n_paths):
                               jax.random.PRNGKey(0))
 
 
-#: Engine -> (levels coarse to fine, derivative_study keyword arguments).
-#: Built once at import so every study of an engine reuses its compilations.
+#: Engine -> (levels coarse to fine, or a function of the spot returning them,
+#: derivative_study keyword arguments). Built once so every study of an
+#: engine reuses its compilations.
 ENGINES = {
     "closed form": ([_closed_form], dict(ref_rtol=1e-8, bump_rtol=1e-4)),
     "PDE": ([_pde(PDEConfig(n_spot=300, n_time=200)),
              _pde(PDEConfig(n_spot=600, n_time=400))], dict(ref_rtol=1e-2)),
+    "PDE, frozen grid": (_pde_frozen, dict(ref_rtol=1e-2)),
     "tree": ([_tree(400), _tree(800)], dict(ref_rtol=1e-2)),
     "MC": ([_mc(10_000), _mc(40_000)],
            dict(ref_rtol=5e-2, rel_steps=(1e-1, 1e-2, 1e-3, 1e-4, 1e-5))),
@@ -132,30 +155,36 @@ def exact(spot: float) -> dict[str, float]:
 def study(engine: str, greek: str, spot: float):
     """The ``derivative_study`` of one cell."""
     levels, kwargs = ENGINES[engine]
+    if callable(levels):
+        levels = levels(spot)
     index, scale = GREEKS[greek]
     return derivative_study(levels, jnp.array([spot, VOL, EXPIRY]), index,
                             reference=exact(spot)[greek], scale=scale,
                             atol=1e-6, **kwargs)
 
 
-# Roadmap items owning the defects (docs/roadmap.md § 5.8).
-PDE_GRID = "PDE: hold the grid constant while differentiating"
-TREE = "Tree Greeks"
-MC_2ND = "Monte Carlo second-order Greeks"
-MC_THETA = "Theta by autodiff on every engine"
+# Owners: the roadmap item (docs/roadmap.md § 5.8) that fixes a defect, or
+# why a cell is expected to stay as it is.
+PDE_BUMP = ("by design: each bumped price builds its own grid — hold it fixed "
+            "with build_dynamic_config (the sensitivity layer does)")
+TREE = "§ 5.8 Tree Greeks"
+MC_2ND = "§ 5.8 Monte Carlo second-order Greeks"
+MC_THETA = "§ 5.8 Theta by autodiff on every engine"
 
-#: Owner of every cell that is not fully right. PDE gamma / vanna: autodiff
-#: is right (the grid is detached from spot) but a bumped spot re-centres the
-#: grid; PDE volga: the grid width scales with vol. Tree: nodes move with spot
-#: and vol, and at spot 100 a node sits on the strike. MC: pathwise gamma of
-#: the kink is zero, reverse over reverse cannot run through diffrax's
-#: while_loop, and the paths integrate over [0, T] with a traced T.
+#: Owner of every cell that is not fully right. PDE (grid per price):
+#: autodiff is right everywhere (the grid builders detach what places the
+#: grid) but a bumped price re-centres / re-sizes its grid, so the converged
+#: bump is wrong for gamma, vanna and volga; the frozen-grid row shows both
+#: routes right. Tree: nodes move with spot and vol, and at spot 100 a node
+#: sits on the strike. MC: pathwise gamma of the kink is zero, reverse over
+#: reverse cannot run through diffrax's while_loop, and the paths integrate
+#: over [0, T] with a traced T.
 OWNERS: dict[tuple[str, str, float], str] = {
-    **{("PDE", "gamma", s): PDE_GRID for s in SPOTS},
-    ("PDE", "vanna", 70.0): PDE_GRID,
-    ("PDE", "vanna", 130.0): PDE_GRID,
-    ("PDE", "volga", 70.0): PDE_GRID,
-    ("PDE", "volga", 130.0): PDE_GRID,
+    **{("PDE", "gamma", s): PDE_BUMP for s in SPOTS},
+    ("PDE", "vanna", 70.0): PDE_BUMP,
+    ("PDE", "vanna", 130.0): PDE_BUMP,
+    ("PDE", "volga", 70.0): PDE_BUMP,
+    ("PDE", "volga", 130.0): PDE_BUMP,
     **{("tree", g, 70.0): TREE for g in GREEKS},
     ("tree", "delta", 100.0): TREE,
     ("tree", "gamma", 100.0): TREE,

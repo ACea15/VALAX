@@ -536,6 +536,7 @@ def _price_via_legacy(
     method: str,
     config: Any,
     key: Any,
+    dynamic_config: Any = None,
 ) -> PricingResult:
     """Delegate to the MC or PDE dispatcher and lift its result."""
     registry = _legacy_registry(method)
@@ -599,6 +600,11 @@ def _price_via_legacy(
     exact = (type(instrument), type(model)) in registry
 
     if method == "mc":
+        if dynamic_config is not None:
+            raise ValueError(
+                "method='mc' takes no dynamic_config: its frozen numerical "
+                "state is the PRNG key, passed as key=."
+            )
         if key is None:
             raise ValueError(
                 "method='mc' needs a PRNG key: pass key=jax.random.PRNGKey(...)."
@@ -618,15 +624,82 @@ def _price_via_legacy(
             price=result.price, stderr=result.stderr, method="mc",
         )
 
-    if exact:
-        from valax.pricing.pde.dispatch import pde_price_dispatch
+    from valax.pricing.pde.dispatch import (
+        accepts_dynamic_config,
+        check_dynamic_config,
+        pde_price_dispatch,
+    )
 
-        result = pde_price_dispatch(instrument, model, config, **market_args)
+    if exact:
+        result = pde_price_dispatch(
+            instrument, model, config, dynamic_config, **market_args
+        )
     else:
+        check_dynamic_config(
+            recipe, dynamic_config,
+            f"({type(instrument).__name__}, {type(model).__name__})",
+        )
+        if accepts_dynamic_config(recipe):
+            market_args = dict(market_args, dynamic_config=dynamic_config)
         result = recipe(
             instrument=instrument, model=model, config=config, **market_args,
         )
     return PricingResult(price=result.price, method="pde")
+
+
+def build_dynamic_config(
+    instrument: Any,
+    model: Any,
+    market: MarketState,
+    *,
+    method: str = "auto",
+    config: Any = None,
+) -> Any:
+    """The dynamic config a route would build for itself at this market.
+
+    ``price()`` takes two kinds of numerical input: ``config``, static
+    settings that specialise the compiled graph, and ``dynamic_config``,
+    traced arrays that are never differentiated — today the PDE grid. This
+    returns the dynamic config the route builds when given none, so that
+    ``price(..., dynamic_config=build_dynamic_config(...))`` reproduces
+    ``price(...)`` exactly at this market, and keeps the grid fixed when the
+    market then moves (bumped re-prices, ladders, finite-difference Greeks).
+
+    Args:
+        instrument: A VALAX instrument pytree.
+        model: A VALAX model pytree, or ``None``.
+        market: The market to build at (the base point).
+        method: Pricing method (``"auto"`` resolves via the policy table).
+        config: The static config (``None``: the pair's default).
+
+    Returns:
+        A :class:`~valax.pricing.pde.config.PDEDynamicConfig` for a PDE
+        route with a grid builder, else ``None`` — analytic and lattice
+        routes, Monte Carlo (whose frozen state is ``key``) and the PDE
+        recipes that still build their own grid (short-rate) have nothing
+        to freeze here.
+    """
+    _ensure_backends()
+    if method == "auto":
+        method = auto_method(instrument, model)
+    else:
+        _validate_method(method)
+    if method != "pde":
+        return None
+    resolved = resolve(instrument, model, market)
+    model = bind_model(model, instrument, resolved, market)
+    config = effective_config(instrument, model, method, config)
+
+    from valax.pricing.pde.dispatch import grid_builder
+
+    for cls in _instrument_bases(type(instrument)):
+        builder = grid_builder(cls, type(model))
+        if builder is not None:
+            break
+    else:
+        return None
+    market_args = _recipe_market_args(builder, resolved)
+    return builder(instrument=instrument, model=model, config=config, **market_args)
 
 
 # ── Public entry point ───────────────────────────────────────────────
@@ -640,6 +713,7 @@ def price(
     method: str = "auto",
     config: Any = None,
     key: Any = None,
+    dynamic_config: Any = None,
 ) -> PricingResult:
     """Price any instrument/model pair against a calibrated market.
 
@@ -665,8 +739,16 @@ def price(
             ``MCConfig``, ``BinomialConfig``, …); ``None`` uses the pair's
             registered default for the method (:func:`effective_config`,
             :mod:`valax.core.policy`). The config used is recorded on the
-            result.
+            result. Static: hashed, compared, part of the compilation key.
         key: PRNG key — required for ``method="mc"``.
+        dynamic_config: Traced numerical state that is never differentiated
+            and needs no recompilation when it changes — a
+            :class:`~valax.pricing.pde.config.PDEDynamicConfig` (the grid)
+            for the PDE routes that accept one. ``None``: built from the
+            inputs. Build one at a base point with
+            :func:`build_dynamic_config` to hold the grid fixed while the
+            market moves, or pass a tailored grid. The inputs are described
+            in ``docs/guide/tutorial-unified-pricing.md`` § 1.
 
     Returns:
         A :class:`PricingResult` carrying the price, the method used,
@@ -674,8 +756,9 @@ def price(
 
     Raises:
         ValueError: If the pair cannot be priced by the requested
-            method, if the method name is unknown, or if ``method="mc"``
-            is requested without a ``key``.  Messages list what *is*
+            method, if the method name is unknown, if ``method="mc"``
+            is requested without a ``key``, or if a ``dynamic_config`` is
+            given to a route that takes none.  Messages list what *is*
             registered.
         KeyError: If a selector names a curve / spot / surface absent
             from ``market``.
@@ -721,6 +804,13 @@ def price(
     config = effective_config(instrument, model, method, config)
 
     if adapter is not None:
+        if dynamic_config is not None:
+            raise ValueError(
+                f"The {method} route for ({type(instrument).__name__}, "
+                f"{type(model).__name__}) takes no dynamic_config; it has no "
+                f"grid or other dynamic numerical state. Pass "
+                f"dynamic_config=None."
+            )
         result = adapter(
             instrument=instrument,
             model=model,
@@ -731,6 +821,6 @@ def price(
         )
     else:
         result = _price_via_legacy(
-            instrument, model, resolved, method, config, key,
+            instrument, model, resolved, method, config, key, dynamic_config,
         )
     return dataclasses.replace(result, config=config)

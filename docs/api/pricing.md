@@ -530,6 +530,24 @@ recipes) if the pair is unregistered.
 
 ::: valax.pricing.pde.registered_recipes
 
+### Dynamic config: the grid as an input
+
+The equity recipes (Black-Scholes European, American, digital and barrier;
+local vol; Heston) solve on a grid passed in when given one, and register the
+builder of the grid they would build themselves. The short-rate recipes still
+build their own grid and refuse one. Why the grid is a dynamic input and not
+part of `PDEConfig`:
+[tutorial § 1](../guide/tutorial-unified-pricing.md#three-kinds-of-input-differentiated-static-dynamic);
+how to use it: [PDE guide § 4](../guide/pde.md#4-greeks-via-autodiff).
+
+::: valax.pricing.pde.PDEDynamicConfig
+
+::: valax.pricing.pde.pde_dynamic_config
+
+::: valax.pricing.pde.register_grid
+
+::: valax.pricing.pde.grids.check_grid_1d
+
 ### Configuration enums
 
 ::: valax.pricing.pde.Scheme

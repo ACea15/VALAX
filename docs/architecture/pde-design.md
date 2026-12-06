@@ -241,12 +241,20 @@ cell apart; a finite-difference bump only recovers gamma once `h ≳ dx`.
    (still centred on spot), but the *only* differentiable spot dependence is now
    the read-off query `ln(spot)`. The grid is a numerical scaffold; its
    placement gradient is a discretization artifact, and dropping it is the
-   correct definition of a PDE Greek. `vol`/`expiry` are left **live** so
-   vega/theta keep the grid-width sensitivity (detaching them regresses vega).
+   correct definition of a PDE Greek. **`vol` and `expiry`, which size the
+   grid, are detached the same way.** (An earlier version left them live "so
+   vega/theta keep the grid-width sensitivity", claiming that detaching them
+   regressed vega; no test or measurement supported that, and measurement
+   says the opposite. At spot 70, 300 × 200, vega was 8.65952 live and is
+   8.61834 detached, against an exact 8.61873: the live grid-width term was
+   pure discretisation artefact. The same term made volga −22.621 against an
+   exact 114.539; detached it is 114.516. See
+   [JAX Patterns § 7.3](jax-patterns.md#73-which-to-use).)
    European/American/digital recipes inherit this from the shared builder;
    **barriers** (which mesh with `uniform_linear_grid`, one edge pinned to the
    barrier) apply the same detachment at the recipe level in `_barrier_bs` —
-   grid bounds on `ln(stop_gradient(spot))`, read-off query left live. Barrier
+   grid bounds on `ln(stop_gradient(spot))` with a half-width on the detached
+   vol and expiry, read-off query and barrier edge left live. Barrier
    gamma then matches a QuantLib FD reference and obeys in/out gamma parity
    `Γ(KO) + Γ(KI) = Γ(vanilla)`. The local-vol recipe also detaches its
    grid-width reference vol, and Heston detaches `v0` / `theta` for mesh
@@ -281,6 +289,21 @@ Regression coverage: `tests/test_pde/test_grids.py`,
 cross-checks `test_pde_pr1_ql.py::{test_european_gamma_matches_quantlib,
 test_barrier_gamma_matches_quantlib}`, and the `--benchmark-only` convergence
 profile in `test_gamma_benchmark.py`.
+
+**Holding the grid fixed for bumps.** Detachment fixes autodiff; a bumped
+re-price still rebuilds the grid at the bumped input. The equity recipes
+therefore also accept the grid as an input — a `PDEDynamicConfig`, passed
+through `price(..., dynamic_config=...)`, built at a base point by
+`build_dynamic_config` from the grid builder each recipe registers
+(`register_grid`) — and the sensitivity layer passes it to every bumped
+price. The grid is dynamic data, not part of the static `PDEConfig`, because
+configs are hashed and compared (`PricingResult.config`, calibration
+provenance) and arrays are neither. Usage:
+[PDE guide § 4](../guide/pde.md#4-greeks-via-autodiff); every Greek of every
+engine, with the grid per price and frozen:
+[Greeks § 6.5](../theory/greeks.md#65-which-greeks-to-trust-per-engine)
+(`tests/test_greeks/test_engine_derivatives.py`,
+`tests/test_pde/test_dynamic_config.py`).
 
 ### 4.3 `linalg.py` — the tridiagonal workhorse
 

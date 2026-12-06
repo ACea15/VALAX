@@ -267,19 +267,20 @@ value of that Greek, against the closed-form Greeks.
 
 - **Closed form: autodiff is exact** (errors around $10^{-15}$); bumping costs
   three to four digits even at a sensible bump (§6.2).
-- **PDE: autodiff is right for four Greeks and wrong for one.** Delta and
-  gamma are within $10^{-4}$, because the read-off is a smooth interpolant on
-  a grid detached from spot ([PDE design](../architecture/pde-design.md)); vega
-  and vanna within 1%. **Volga by autodiff is wrong away from the money** (94%
-  worst case) and does not improve with a finer grid, while bumping vol on the
-  same PDE price gives it to 4%. The cause is the tree's, in vol instead of
-  spot: the grid width scales with vol, so nodes slide past the strike as vol
-  moves and the price is wiggly on that scale. Autodiff differentiates the
-  wiggle exactly. The 1-point bump only averages over it: a bumped re-price
-  rebuilds the grid too, so shrinking the bump until the finite difference
-  converges lands on the autodiff value, not the true one. Diagnosed in
-  [Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)
-  (open), with a warning on the [PDE guide](../guide/pde.md#4-greeks-via-autodiff).
+- **PDE: autodiff is right for every Greek** (worst case $3\times10^{-4}$),
+  because the read-off is a smooth interpolant and nothing that places the
+  grid — spot, vol, expiry — is differentiated
+  ([PDE design](../architecture/pde-design.md)). Until 2026-12 the grid width
+  moved with vol, so nodes slid past the strike as vol moved and the price
+  was wiggly on that scale: autodiff volga was 94% wrong away from the money
+  and did not improve with a finer grid
+  ([Numerical Pitfalls entry 7](../architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)).
+  Bumping is a different matter: each bumped `pde_price` still builds its
+  grid at the bumped input, so a 1-point vol bump is an average over node
+  crossings (4% here) and a converged bump lands on the wiggle. To bump,
+  hold the grid fixed
+  ([PDE guide](../guide/pde.md#the-grid-is-not-differentiated-and-can-be-held-fixed));
+  § 6.5 shows both routes with the grid per price and frozen.
 - **Tree: autodiff fails for every Greek that moves a node across the
   strike.** At a fixed number of steps the tree price is piecewise *linear* in
   spot: each terminal node scales with spot and its payoff has a kink, so
@@ -310,10 +311,8 @@ value of that Greek, against the closed-form Greeks.
     (0.5–5%); a bumped gamma does not converge as the bump shrinks, and is
     zero from $h = 10^{-3}$ down, like the pathwise one.
 
-The working rule: autodiff for the closed form and for PDE delta, gamma, vega
-and vanna. For PDE volga, until the grid is held constant (entry 7), neither
-autodiff nor a converged bump is right; a 1-point vol bump is within about 1%
-here, but as an average over node crossings, not a derivative. Bump a tree by
+The working rule: autodiff for the closed form and the PDE. Bump the PDE only
+on a grid held fixed (the sensitivity functions do this themselves). Bump a tree by
 clearly more than one node spacing, which is an average of the same kind; for
 Monte Carlo, take gamma, vanna and volga by bumping a few units or smooth the
 payoff. Whichever route, check it against a convergence study of the finite
@@ -340,25 +339,26 @@ import jax.numpy as jnp
 
 from valax.greeks import derivative_study, format_study
 from valax.instruments.options import EuropeanOption
-from valax.pricing.pde.config import PDEConfig
-from valax.pricing.pde.solvers import pde_price
+from valax.pricing.lattice.binomial import BinomialConfig, binomial_price
 
 
-def on_grid(config):            # x = (spot, vol, expiry), a tuple of scalars
-    return lambda x: pde_price(
+def tree(n_steps):              # x = (spot, vol, expiry), a tuple of scalars
+    return lambda x: binomial_price(
         EuropeanOption(strike=jnp.asarray(100.0), expiry=x[2], is_call=True),
-        x[0], x[1], jnp.asarray(0.03), jnp.asarray(0.0), config)
+        x[0], x[1], jnp.asarray(0.03), jnp.asarray(0.0), BinomialConfig(n_steps=n_steps))
 
 
-study = derivative_study(
-    [on_grid(PDEConfig(n_spot=300, n_time=200)), on_grid(PDEConfig(n_spot=600, n_time=400))],
-    jnp.array([70.0, 0.2, 1.0]), (1, 1), reference=114.539)   # volga at spot 70
+study = derivative_study([tree(400), tree(800)], jnp.array([70.0, 0.2, 1.0]),
+                         (1, 1), reference=114.539)               # volga at spot 70
 study.verdict    # 'non-smooth'
-study.reason     # 'autodiff = converged bump = -22.5044 ≠ reference 114.539;
-                 #  error 137 → 137 under refinement'
-study.average    # True: a large vol bump hits 114 by averaging over node crossings
+study.reason     # 'autodiff = converged bump = -21.7364 ≠ reference 114.539;
+                 #  error 138 → 136 under refinement'
+study.bump_ok    # False: bumping the tree is no way out
 print(format_study(study))      # every step's finite difference, plateau marked
 ```
+
+The PDE gave the same verdict for volga before its grid was fixed (−22.5,
+2026-12); the same study now reports `"ok"` (114.533 on 600 × 400).
 
 Besides the four verdicts it reports `"raises"` (autodiff could not run, as
 for Monte Carlo vanna through diffrax) and separates a kink *at* the point —
@@ -446,12 +446,11 @@ def greeks_across_engines(n_paths):
 
 d = greeks_across_engines(n(50_000, 10_000))
 ad, fd = d["ad"], d["fd"]
-# Self-checks: each claim in the text. The PDE-volga check pins a known defect: when it
-# is fixed this assertion fails, and the text (and the PDE guide's warning) must change.
+# Self-checks: each claim in the text. The tree and Monte Carlo checks pin known
+# defects: when one is fixed its assertion fails, and the text must change with it.
 assert all(ad["closed form", g] < 1e-10 for g in GREEKS)
-assert ad["PDE", "delta"] < 1e-3 and ad["PDE", "gamma"] < 1e-3
-assert ad["PDE", "vega"] < 2e-2 and ad["PDE", "vanna"] < 2e-2
-assert ad["PDE", "volga"] > 0.5 and fd["PDE", "volga"] < 0.1
+assert all(ad["PDE", g] < 1e-3 for g in GREEKS)        # grid placement detached (2026-12)
+assert fd["PDE", "volga"] < 0.1
 assert ad["tree", "gamma"] == 1.0 and ad["tree", "vanna"] > 0.5 and ad["Monte Carlo", "gamma"] == 1.0
 assert isinstance(ad["Monte Carlo", "vanna"], str) and isinstance(ad["Monte Carlo", "volga"], str)
 assert abs(d["tree_ad"][-1]) > 10 * abs(d["tree_fd"][-1])
@@ -492,8 +491,9 @@ print(render(fig, height=720))
 The § 6.4 figure measures errors at one bump size. This map applies the
 [convergence study](../api/greeks.md#derivative-convergence-study) to every
 cell instead: the same one-year call (strike 100, vol 20%, rate 3%) through
-the closed form, the PDE (300×200 → 600×400), the CRR tree (400 → 800 steps)
-and Monte Carlo (10k → 40k paths, fixed key), for six Greeks — theta as
+the closed form, the PDE (300×200 → 600×400; once with the grid each price
+builds for itself, once on the grid frozen at the base point), the CRR tree
+(400 → 800 steps) and Monte Carlo (10k → 40k paths, fixed key), for six Greeks — theta as
 $-\partial V/\partial T$ — at spots 70, 100 and 130. The top panel is
 autodiff's verdict; the bottom one grades the other route, the finite
 difference shrunk until it converges. Hover a cell for the numbers, the
@@ -525,7 +525,7 @@ with open(REPO_ROOT / "tests/golden/engine_derivatives.csv", newline="") as fh:
 engines = list(dict.fromkeys(r["engine"] for r in rows))
 greeks = list(dict.fromkeys(r["greek"] for r in rows))
 spots = list(dict.fromkeys(r["spot"] for r in rows))
-assert len(rows) == len(engines) * len(greeks) * len(spots) == 72
+assert len(rows) == len(engines) * len(greeks) * len(spots)
 cell = {(r["engine"], r["greek"], r["spot"]): r for r in rows}
 
 # Discrete colour per outcome: green right, amber converging, coral wrong, violet raises.
@@ -553,7 +553,7 @@ for row, (field, legend) in enumerate((("verdict", AUTODIFF), ("bump_ok", BUMP))
             f"{e} · {c['greek']} · spot {float(c['spot']):g}<br>"
             f"autodiff {fmt(c['autodiff'])} · bump {fmt(c['plateau'])} · "
             f"exact {fmt(c['reference'])}<br>{c['reason']}"
-            + (f"<br>owner: § 5.8 {c['owner']}" if c["owner"] else "")
+            + (f"<br>owner: {c['owner']}" if c["owner"] else "")
             for c in cells])
     fig.add_heatmap(z=z, x=x, y=engines, text=text, texttemplate="%{text}",
                     customdata=hover, hovertemplate="%{customdata}<extra></extra>",
@@ -564,11 +564,13 @@ fig.update_layout(margin=dict(t=40, b=40))
 print(render(fig, height=620))
 ```
 
-The map reads as § 6.4 does, with two things a single bump could not show.
-On the PDE, autodiff gamma and vanna are right while the converged bump is
-wrong (a bumped spot re-centres the grid), and volga is wrong both ways. The
-tree at spot 100 has a node on the strike: autodiff returns one one-sided
-slope and the central bump averages the two, which the study reports as a
-kink at the point rather than a bug. Monte Carlo theta raises by autodiff
-(the paths integrate up to the expiry being differentiated) while its
-converged bump is right.
+The map reads as § 6.4 does, with things a single bump could not show. On
+the PDE with the grid built per price, autodiff is right everywhere while
+the converged bump is wrong for gamma, vanna and volga (a bumped price
+re-centres and re-sizes its grid); on the grid built at the base point and
+held fixed (`build_dynamic_config`), both routes are right in every cell —
+the same discrete function, differentiated two ways. The tree at spot 100 has
+a node on the strike: autodiff returns one one-sided slope and the central
+bump averages the two, which the study reports as a kink at the point rather
+than a bug. Monte Carlo theta raises by autodiff (the paths integrate up to
+the expiry being differentiated) while its converged bump is right.

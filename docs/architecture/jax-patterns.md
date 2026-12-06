@@ -729,28 +729,35 @@ Neither dominates.
   errors of 3.5e-5 and 4.3e-4. Vol and rate scenarios change the operator,
   so they need a solve per scenario on either grid.
 
-**The design VALAX adopts** (decided, not yet implemented;
-[roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)) uses
-both, each for what it fixes:
+**The design VALAX uses** (implemented for the equity PDE recipes; the
+short-rate recipes follow,
+[roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines))
+uses both, each for what it fixes:
 
 1. **`stop_gradient` lives in the grid builder, on every placement input**
-   (spot, vol, and anything else that sizes or centres the grid). A grid can
-   then never move under autodiff, whoever builds it and wherever. Today
-   `uniform_log_spot_grid` detaches spot and leaves vol live, which is why
-   `pde_price`'s autodiff volga is wrong: a detach that has to be remembered
-   per input gets forgotten.
-2. **Pricers accept an explicit grid.** Left out, the pricer builds one from
-   its inputs (adaptive, right for one-off prices and scenarios). Passed in,
-   it is used as is.
-3. **Finite differences pass the grid built at the base point $X_0$**, and
-   evaluate every point of the stencil on it: $X_0 \pm \varepsilon/2$ for a
-   first derivative, $X_0 - h, X_0, X_0 + h$ for a second, the four corners
-   for a cross derivative. Calling the pricer at $X_0 + h$ *without* the grid
-   would rebuild it there, and the bump would measure the grid's movement
-   again. On that shared grid the finite difference converges to the
-   autodiff value
+   (spot, vol, expiry, and anything else that sizes or centres the grid). A
+   grid can then never move under autodiff, whoever builds it and wherever.
+   `uniform_log_spot_grid` and the barrier recipe detach spot, vol and
+   expiry; vol used to be live, which is what made `pde_price`'s autodiff
+   volga wrong: a detach that has to be remembered per input gets forgotten.
+2. **Pricers accept an explicit grid**: `pde_price(..., grid=)`, and through
+   `price()` a `dynamic_config=PDEDynamicConfig(grid=...)`. Left out, the
+   pricer builds one from its inputs (adaptive, right for one-off prices and
+   scenarios). Passed in, it is used as is (validated before tracing). It is
+   *dynamic* data, not a field of the static `PDEConfig`: configs are hashed
+   and compared, and a static grid would also recompile for every base
+   point.
+3. **Finite differences pass the grid built at the base point $X_0$**
+   (`build_dynamic_config`), and evaluate every point of the stencil on it:
+   $X_0 \pm \varepsilon/2$ for a first derivative, $X_0 - h, X_0, X_0 + h$
+   for a second, the four corners for a cross derivative. Calling the pricer
+   at $X_0 + h$ *without* the grid would rebuild it there, and the bump would
+   measure the grid's movement again. On that shared grid the finite
+   difference converges to the autodiff value
    ([Numerical Pitfalls entry 7](numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input),
-   constant-grid table). Spot ladders pass one grid too, and cost one solve.
+   constant-grid table). The sensitivity layer does this for every mode that
+   re-prices (`Forward`, `FiniteDifference`). Spot ladders pass one grid
+   too, and cost one solve.
 
 Two rules whichever way you go:
 
@@ -762,7 +769,7 @@ Two rules whichever way you go:
 
     | `vol` detached in | vega (exact 8.61873) | volga (exact 114.539) |
     |---|---|---|
-    | nowhere (as shipped) | 8.65952 | −22.621 |
+    | nowhere (as shipped until 2026-12) | 8.65952 | −22.621 |
     | the grid only | 8.61834 | 114.516 |
     | the operator only | 0.04119 | −137.809 |
     | both | 0 | 0 |

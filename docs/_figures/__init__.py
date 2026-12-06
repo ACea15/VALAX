@@ -137,6 +137,35 @@ def _to_numpy(tree: Any) -> Any:
     return tree
 
 
+#: ``valax/`` as it was when this process first imported the figure helpers
+#: (which is when it imported ``valax``). Python never re-imports a module, so
+#: a long-running ``mkdocs serve`` keeps computing with this code even after
+#: the files change — while the cache key fingerprints the files on disk.
+_IMPORTED_FINGERPRINT = _valax_fingerprint()
+
+
+class StaleValaxError(RuntimeError):
+    """``valax/`` changed on disk since this docs process imported it."""
+
+
+def _check_not_stale() -> None:
+    """Refuse to compute with a ``valax`` older than the files on disk.
+
+    Computing would mix old code with a cache key for the new files: the
+    figure would be wrong, and the cache would hand the wrong result to every
+    later build too.
+
+    Raises:
+        StaleValaxError: If any ``valax/**/*.py`` changed since import.
+    """
+    if _valax_fingerprint() != _IMPORTED_FINGERPRINT:
+        raise StaleValaxError(
+            "valax/ changed on disk since this docs process imported it; the "
+            "figure would be computed with the old code. Restart `mkdocs serve` "
+            "(live reload does not re-import Python modules)."
+        )
+
+
 def cache_key(fn: Callable[..., Any], args: tuple, kwargs: dict) -> str:
     """The disk-cache key of ``fn(*args, **kwargs)``."""
     h = hashlib.sha256()
@@ -163,6 +192,7 @@ def cached(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        _check_not_stale()
         directory = _cache_dir()
         if directory is None:
             return _to_numpy(fn(*args, **kwargs))

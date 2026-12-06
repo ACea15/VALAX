@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from valax.core.market_state import MarketState
-from valax.core.pricing import price
+from valax.core.pricing import build_dynamic_config, price
 from valax.curves.discount import DiscountCurve
 from valax.curves.graph import CurveGraph
 from valax.greeks import (
@@ -239,13 +239,35 @@ def test_market_greeks_agree_with_reverse(mode):
 def test_theta_default_pde_is_the_one_day_bump():
     option, model, market, cfg = _option(), _bs_model(), _market(), PDEConfig()
     dt = 1.0 / 365.0
-    value = lambda inst: price(inst, model, market, method="pde", config=cfg).price
     bumped = eqx.tree_at(lambda i: i.expiry, option, option.expiry - dt)
+
+    def value(inst, dc=None):
+        return price(inst, model, market, method="pde", config=cfg,
+                     dynamic_config=dc).price
+
+    # The default rule: a one-day bump, each price on its own grid.
     expected = (value(bumped) - value(option)) / dt
     assert float(theta(option, model, market, method="pde", config=cfg)) == float(expected)
+    # The same formula as an explicit mode holds the grid at the base expiry.
+    frozen = build_dynamic_config(option, model, market, method="pde", config=cfg)
+    on_frozen = (value(bumped, frozen) - value(option, frozen)) / dt
     as_mode = theta(option, model, market, method="pde", config=cfg,
                     mode=FiniteDifference(rel_step=0.0, abs_step=dt, scheme="backward"))
-    np.testing.assert_allclose(as_mode, expected, rtol=1e-10)
+    np.testing.assert_allclose(as_mode, on_frozen, rtol=1e-10)
+
+
+@pytest.mark.parametrize("mode", MODES, ids=MODE_IDS)
+def test_pde_modes_agree_on_the_frozen_grid(mode):
+    """On the PDE the non-reverse modes hold the grid at the base point, so
+    every mode differentiates the same discrete function."""
+    option, model, market, cfg = _option(), _bs_model(), _market(), PDEConfig()
+    kw = dict(method="pde", config=cfg)
+    np.testing.assert_allclose(spot_delta(option, model, market, mode=mode, **kw),
+                               spot_delta(option, model, market, **kw), rtol=1e-6)
+    np.testing.assert_allclose(model_gradient(option, model, market, mode=mode, **kw).vol,
+                               model_gradient(option, model, market, **kw).vol, rtol=1e-6)
+    np.testing.assert_allclose(theta(option, model, market, mode=mode, **kw),
+                               theta(option, model, market, mode=Reverse(), **kw), rtol=1e-6)
 
 
 def test_theta_explicit_reverse_on_analytic_matches_default():

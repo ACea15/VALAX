@@ -43,7 +43,7 @@ diverges: the point is to *observe* the failure, not to avoid it.
 | [`01_sabr_vol_convention_mismatch.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/01_sabr_vol_convention_mismatch.py) | — (calibration-convention mismatch; no PDE counterpart here) |
 | [`02_where_guard_kills_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/02_where_guard_kills_the_derivative.py) | [entry 5](#5-a-value-correct-guard-with-no-derivative-jnpwhere-on-a-removable-singularity) |
 | [`03_unrolled_series_compile_time.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/03_unrolled_series_compile_time.py) | [entry 6](#6-graph-size-is-a-cost-an-unrolled-series-made-a-gradient-compile-for-seven-minutes) |
-| [`04_moving_mesh_breaks_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/04_moving_mesh_breaks_the_derivative.py) | [entry 7](#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input) (open) |
+| [`04_moving_mesh_breaks_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/04_moving_mesh_breaks_the_derivative.py) | [entry 7](#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input) (fixed for the equity PDE; open for the tree) |
 | [`05_pathwise_second_derivative_of_a_kink.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/05_pathwise_second_derivative_of_a_kink.py) | [entry 8](#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink) (open) |
 
 ---
@@ -730,10 +730,14 @@ compile timings and the broadcast trick, is
 
 ## 7. Autodiff differentiates the function you wrote: a mesh that moves with the input
 
-**Status: open.** Diagnosed and reproduced; the code is unchanged. Until it is
-fixed, PDE volga and tree gamma, vanna and volga from VALAX are not reliable
-by autodiff *or* by a converged bump (see the working rule in
-[Greeks § 6.4](../theory/greeks.md#64-greeks-across-engines-autodiff-and-finite-differences)).
+**Status: fixed for the equity PDE (2026-12); open for the CRR tree and the
+short-rate meshes.** The equity grid builders now detach every input that
+places the grid, and the grid can be passed in and held fixed for bumps
+(`PDEDynamicConfig`, `build_dynamic_config`; see *The fix* below).
+The symptom, diagnosis and measurements below are kept as found. Tree
+gamma, vanna and volga are still not reliable by autodiff *or* by a converged
+bump; the current state of every engine is
+[Greeks § 6.5](../theory/greeks.md#65-which-greeks-to-trust-per-engine).
 
 **Context.** The 1-D Black–Scholes PDE (`pde_price`, grid from
 `uniform_log_spot_grid` in `valax/pricing/pde/grids.py`) and the CRR tree
@@ -779,7 +783,9 @@ sign), vega is 2.6% off, volga 93% and vanna more than 100%.
    [PDE design note](pde-design.md#read-off-grid-detachment-and-second-order-greeks-gamma)
    detaches spot from the grid and states that `vol` is left live on purpose
    ("detaching them regresses vega"). The measurement below says the opposite
-   for the 1-D European; what that sentence was based on is not yet found.
+   for the 1-D European. The sentence came with the gamma fix (commit
+   `398f94dc`), which added gamma tests only; no measurement supported it,
+   and it has been corrected.
 
 ### Root cause
 
@@ -836,17 +842,28 @@ autodiff value, against an exact 0.062592. A 1-unit bump gives 0.062095 and a
 3-unit bump 0.064025: an average whose accuracy depends on the bump relative
 to the node spacing, not a converged derivative.
 
-### The fix (not yet applied)
+### The fix
 
-- **PDE: the grid is numerical configuration, not a function of the
-  differentiated inputs.** A helper may choose it from reference spot and vol,
-  but that choice happens outside the function being differentiated, and the
-  grid is then held constant for the autodiff pass and for bumped re-prices
-  alike. `stop_gradient` inside the pricer gives the right autodiff value but
-  leaves bumps moving the grid (the trade-off, measured, is
-  [JAX Patterns § 7](jax-patterns.md#7-stop_gradient-and-numerical-scaffolds)). For scenario revaluation with large shocks a
-  grid fixed at the base inputs must be wide enough, or rebuilt per scenario;
-  that is valuation, not differentiation, so rebuilding is fine there.
+- **PDE (applied to the equity recipes).** Two parts, each fixing one route
+  ([JAX Patterns § 7.3](jax-patterns.md#73-which-to-use)):
+    - *Autodiff:* the grid builders apply `stop_gradient` to every input
+      that places the grid — spot, vol and expiry in `uniform_log_spot_grid`
+      and the barrier recipe. Volga at spot 70 is now 114.516 (300 × 200)
+      and 114.533 (600 × 400), vega 8.618 (was 8.660); prices are
+      bit-identical.
+    - *Bumps:* the grid is an input. `price(..., dynamic_config=...)` takes a
+      `PDEDynamicConfig` holding it, `build_dynamic_config` builds the one a
+      route would build at a base point, and the sensitivity layer passes it
+      to every re-price (`mode=Forward()` / `FiniteDifference()`). On it,
+      bumped gamma converges to autodiff (0.010200 at $h = 0.5$ against
+      0.010203 at spot 70) instead of to zero. The grid is dynamic data, not
+      part of the static `PDEConfig`. For scenario revaluation with large
+      shocks a grid fixed at the base inputs must be wide enough, or rebuilt
+      per scenario; that is valuation, not differentiation, so rebuilding
+      (passing no grid) is fine there.
+- **PDE (open): the short-rate recipes** size `centred_state_grid` from the
+  model's σ and build it themselves; they refuse a passed grid until
+  migrated ([roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)).
 - **Tree:** a lattice centred on a constant reference spot with an
   interpolated read-off (which makes it a fixed-grid scheme), a smoothed
   terminal payoff, or documented bump Greeks with a bump wider than the node

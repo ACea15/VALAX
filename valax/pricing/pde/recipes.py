@@ -76,9 +76,12 @@ from valax.pricing.pde.coefficients import (
     heston_operator_2d,
     lv_operator_stack,
 )
-from valax.pricing.pde.dispatch import PDEResult, register
+from valax.pricing.pde.config import PDEDynamicConfig
+from valax.pricing.pde.dispatch import PDEResult, register, register_grid
 from valax.pricing.pde.exercise import penalty_solver
 from valax.pricing.pde.grids import (
+    Grid2D,
+    check_grid_1d,
     log_spot_variance_grid,
     read_off_1d,
     read_off_2d,
@@ -94,11 +97,39 @@ from valax.pricing.pde.terminal import (
 )
 
 
-def _european_value(instrument, model, config, spot):
-    """Continuation (European) value read off at ``spot`` — shared helper."""
-    grid = uniform_log_spot_grid(
+def _bs_grid(instrument, model, config, spot):
+    """The log-spot grid of the Black-Scholes recipes at these inputs."""
+    return uniform_log_spot_grid(
         spot, model.vol, instrument.expiry, n=config.n_spot, half_width=config.spot_range
     )
+
+
+def _given_grid(dynamic_config, field="grid"):
+    """The grid passed in ``dynamic_config.<field>``, or ``None``."""
+    if dynamic_config is None:
+        return None
+    return getattr(dynamic_config, field)
+
+
+def _log_spot_grid(dynamic_config, instrument, model, config, spot, field="grid"):
+    """A passed-in log-spot grid (validated), else the one built from inputs."""
+    grid = _given_grid(dynamic_config, field)
+    if grid is None:
+        return _bs_grid(instrument, model, config, spot)
+    return check_grid_1d(grid, covers=(jnp.log(spot),), name=f"dynamic_config.{field}")
+
+
+@register_grid(EuropeanOption, BlackScholesModel)
+@register_grid(AmericanOption, BlackScholesModel)
+@register_grid(DigitalOption, BlackScholesModel)
+def _bs_dynamic_config(*, instrument, model, config, spot):
+    return PDEDynamicConfig(grid=_bs_grid(instrument, model, config, spot))
+
+
+def _european_value(instrument, model, config, spot, grid=None):
+    """Continuation (European) value read off at ``spot`` — shared helper."""
+    if grid is None:
+        grid = _bs_grid(instrument, model, config, spot)
     operator = bs_operator(model, grid)
     boundary = bs_european_boundary(
         grid, instrument.strike, model.rate, model.dividend, instrument.is_call
@@ -117,8 +148,9 @@ def _european_value(instrument, model, config, spot):
 
 
 @register(EuropeanOption, BlackScholesModel)
-def _european_bs(*, instrument, model, config, spot):
-    return PDEResult(price=_european_value(instrument, model, config, spot))
+def _european_bs(*, instrument, model, config, spot, dynamic_config=None):
+    grid = _log_spot_grid(dynamic_config, instrument, model, config, spot)
+    return PDEResult(price=_european_value(instrument, model, config, spot, grid))
 
 
 def _lv_reference_vol(model, spot, expiry):
@@ -134,12 +166,26 @@ def _lv_reference_vol(model, spot, expiry):
     return lax.stop_gradient(model.surface(forward, expiry))
 
 
-@register(EuropeanOption, LocalVolModel)
-def _european_lv(*, instrument, model, config, spot):
+def _lv_grid(instrument, model, config, spot):
+    """The log-spot grid of the local-vol recipe at these inputs."""
     ref_vol = _lv_reference_vol(model, spot, instrument.expiry)
-    grid = uniform_log_spot_grid(
+    return uniform_log_spot_grid(
         spot, ref_vol, instrument.expiry, n=config.n_spot, half_width=config.spot_range
     )
+
+
+@register_grid(EuropeanOption, LocalVolModel)
+def _lv_dynamic_config(*, instrument, model, config, spot):
+    return PDEDynamicConfig(grid=_lv_grid(instrument, model, config, spot))
+
+
+@register(EuropeanOption, LocalVolModel)
+def _european_lv(*, instrument, model, config, spot, dynamic_config=None):
+    grid = _given_grid(dynamic_config)
+    if grid is None:
+        grid = _lv_grid(instrument, model, config, spot)
+    else:
+        check_grid_1d(grid, covers=(jnp.log(spot),), name="dynamic_config.grid")
     operator = lv_operator_stack(
         model, grid, spot, expiry=instrument.expiry, n_time=config.n_time
     )
@@ -159,24 +205,13 @@ def _european_lv(*, instrument, model, config, spot):
     return PDEResult(price=read_off_1d(grid, values, jnp.log(spot)))
 
 
-@register(EuropeanOption, HestonModel)
-def _european_heston(*, instrument, model, config, spot):
-    """European option under Heston via an ADI finite-difference solve.
-
-    ``config`` is a :class:`~valax.pricing.pde.config.PDEConfig2D` (its
-    ``scheme`` must be one of the ADI schemes). Grid *placement* is a numerical
-    scaffold, so the spot and the variance centre / reference are detached from
-    autodiff; the differentiable dependence lives entirely in the read-off
-    queries — ``ln(spot)`` (delta / gamma) and the variance level ``v0``
-    (v0-vega) — while the model parameters ``kappa, theta, xi, rho`` stay live
-    through the operator coefficients.
-    """
+def _heston_grid(instrument, model, config, spot):
+    """The log-spot × variance grid of the Heston recipe at these inputs."""
     # Detached references used only to size / place the mesh.
     v0_ref = lax.stop_gradient(model.v0)
     theta_ref = lax.stop_gradient(model.theta)
     vol_ref = jnp.sqrt(jnp.maximum(v0_ref, theta_ref))
-
-    grid = log_spot_variance_grid(
+    return log_spot_variance_grid(
         spot,
         instrument.expiry,
         v0_ref,
@@ -187,6 +222,37 @@ def _european_heston(*, instrument, model, config, spot):
         v_scale=config.y_scale,
         vol_ref=vol_ref,
     )
+
+
+@register_grid(EuropeanOption, HestonModel)
+def _heston_dynamic_config(*, instrument, model, config, spot):
+    return PDEDynamicConfig(grid=_heston_grid(instrument, model, config, spot))
+
+
+@register(EuropeanOption, HestonModel)
+def _european_heston(*, instrument, model, config, spot, dynamic_config=None):
+    """European option under Heston via an ADI finite-difference solve.
+
+    ``config`` is a :class:`~valax.pricing.pde.config.PDEConfig2D` (its
+    ``scheme`` must be one of the ADI schemes). Grid *placement* is a numerical
+    scaffold, so the spot and the variance centre / reference are detached from
+    autodiff; the differentiable dependence lives entirely in the read-off
+    queries — ``ln(spot)`` (delta / gamma) and the variance level ``v0``
+    (v0-vega) — while the model parameters ``kappa, theta, xi, rho`` stay live
+    through the operator coefficients. A ``dynamic_config.grid`` (a
+    :class:`~valax.pricing.pde.grids.Grid2D`) replaces the built grid.
+    """
+    grid = _given_grid(dynamic_config)
+    if grid is None:
+        grid = _heston_grid(instrument, model, config, spot)
+    else:
+        if not isinstance(grid, Grid2D):
+            raise TypeError(
+                f"dynamic_config.grid must be a Grid2D for the Heston recipe, "
+                f"got {type(grid).__name__}."
+            )
+        check_grid_1d(grid.x, covers=(jnp.log(spot),), name="dynamic_config.grid.x")
+        check_grid_1d(grid.y, covers=(model.v0,), name="dynamic_config.grid.y")
     operator = apply_heston_variance_bc(
         heston_operator_2d(model, grid), grid, model
     )
@@ -210,10 +276,8 @@ def _european_heston(*, instrument, model, config, spot):
 
 
 @register(AmericanOption, BlackScholesModel)
-def _american_bs(*, instrument, model, config, spot):
-    grid = uniform_log_spot_grid(
-        spot, model.vol, instrument.expiry, n=config.n_spot, half_width=config.spot_range
-    )
+def _american_bs(*, instrument, model, config, spot, dynamic_config=None):
+    grid = _log_spot_grid(dynamic_config, instrument, model, config, spot)
     operator = bs_operator(model, grid)
     boundary = american_boundary(grid, instrument.strike, instrument.is_call)
     payoff = intrinsic_payoff(grid, instrument.strike, instrument.is_call)
@@ -232,10 +296,8 @@ def _american_bs(*, instrument, model, config, spot):
 
 
 @register(DigitalOption, BlackScholesModel)
-def _digital_bs(*, instrument, model, config, spot):
-    grid = uniform_log_spot_grid(
-        spot, model.vol, instrument.expiry, n=config.n_spot, half_width=config.spot_range
-    )
+def _digital_bs(*, instrument, model, config, spot, dynamic_config=None):
+    grid = _log_spot_grid(dynamic_config, instrument, model, config, spot)
     operator = bs_operator(model, grid)
     boundary = digital_boundary(instrument.payout, model.rate, instrument.is_call)
     terminal = digital_terminal(
@@ -255,26 +317,45 @@ def _digital_bs(*, instrument, model, config, spot):
     return PDEResult(price=read_off_1d(grid, values, jnp.log(spot)))
 
 
-@register(EquityBarrierOption, BlackScholesModel)
-def _barrier_bs(*, instrument, model, config, spot):
-    half = config.spot_range * model.vol * jnp.sqrt(instrument.expiry)
-    # Grid *placement* is a numerical scaffold: detach ``spot`` so the mesh does
-    # not co-move with it under autodiff (the requirement for a correct
-    # second-order spot Greek, see ``uniform_log_spot_grid``). The read-off
-    # query ``x_query`` below is kept live/differentiable; ``half`` stays live in
-    # vol/expiry so vega/theta keep the grid-width sensitivity.
+def _barrier_grid(instrument, model, config, spot):
+    """The grid of the barrier recipe: from the far edge to the barrier."""
+    half = config.spot_range * lax.stop_gradient(model.vol) * jnp.sqrt(
+        lax.stop_gradient(instrument.expiry)
+    )
+    # Grid *placement* is a numerical scaffold: detach ``spot``, ``vol`` and
+    # ``expiry`` so the mesh does not co-move with them under autodiff (see
+    # ``uniform_log_spot_grid``). The barrier edge stays live: the barrier is
+    # the contract's own boundary, so its sensitivity is real.
     x_center = jnp.log(lax.stop_gradient(spot))
-    x_query = jnp.log(spot)
     x_barrier = jnp.log(instrument.barrier)
-
     if instrument.is_up:
         lo, hi = x_center - half, x_barrier
-        barrier_is_upper = True
     else:
         lo, hi = x_barrier, x_center + half
-        barrier_is_upper = False
+    return uniform_linear_grid(lo, hi, n=config.n_spot)
 
-    grid = uniform_linear_grid(lo, hi, n=config.n_spot)
+
+@register_grid(EquityBarrierOption, BlackScholesModel)
+def _barrier_dynamic_config(*, instrument, model, config, spot):
+    vanilla = _bs_grid(instrument, model, config, spot) if instrument.is_knock_in else None
+    return PDEDynamicConfig(
+        grid=_barrier_grid(instrument, model, config, spot), vanilla_grid=vanilla
+    )
+
+
+@register(EquityBarrierOption, BlackScholesModel)
+def _barrier_bs(*, instrument, model, config, spot, dynamic_config=None):
+    x_query = jnp.log(spot)
+    barrier_is_upper = instrument.is_up
+    grid = _given_grid(dynamic_config)
+    if grid is None:
+        grid = _barrier_grid(instrument, model, config, spot)
+    else:
+        check_grid_1d(
+            grid, covers=(x_query,),
+            edge=("upper" if barrier_is_upper else "lower", jnp.log(instrument.barrier)),
+            name="dynamic_config.grid",
+        )
     operator = bs_operator(model, grid)
     vanilla_bnd = bs_european_boundary(
         grid, instrument.strike, model.rate, model.dividend, instrument.is_call
@@ -293,6 +374,8 @@ def _barrier_bs(*, instrument, model, config, spot):
     knockout = read_off_1d(grid, values, x_query)
 
     if instrument.is_knock_in:
-        vanilla = _european_value(instrument, model, config, spot)
+        vanilla_grid = _log_spot_grid(dynamic_config, instrument, model, config, spot,
+                                      field="vanilla_grid")
+        vanilla = _european_value(instrument, model, config, spot, vanilla_grid)
         return PDEResult(price=vanilla - knockout)
     return PDEResult(price=knockout)

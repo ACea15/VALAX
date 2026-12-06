@@ -133,11 +133,38 @@ def _price_scalar(
     method: str,
     config: Any,
     key: Any,
+    dynamic_config: Any = None,
 ) -> Float[Array, ""]:
     """The scalar price, the quantity every sensitivity differentiates."""
     return price(
-        instrument, model, market, method=method, config=config, key=key
+        instrument, model, market, method=method, config=config, key=key,
+        dynamic_config=dynamic_config,
     ).price
+
+
+def _frozen(
+    instrument: Any,
+    model: Any,
+    market: MarketState,
+    method: str,
+    config: Any,
+    dynamic_config: Any,
+    mode: Any,
+) -> Any:
+    """The dynamic config every price of a sensitivity is computed with.
+
+    A caller's ``dynamic_config`` is used as given. Otherwise, for the modes
+    that re-price at moved inputs (``Forward``, ``FiniteDifference``), the
+    route's own dynamic numerical state (the PDE grid) is built once at the
+    base point and held fixed, so that every mode differentiates the same
+    function. ``Reverse`` needs no freezing: the grid builders detach the
+    inputs that place the grid, so autodiff already sees it fixed.
+    """
+    if dynamic_config is not None or mode is None or type(mode) is Reverse:
+        return dynamic_config
+    from valax.core.pricing import build_dynamic_config
+
+    return build_dynamic_config(instrument, model, market, method=method, config=config)
 
 
 def market_gradient(
@@ -149,6 +176,7 @@ def market_gradient(
     config: Any = None,
     key: Any = None,
     mode: SensitivityMode | None = None,
+    dynamic_config: Any = None,
 ) -> MarketState:
     """``∇`` of the price w.r.t. the market — a ``MarketState``-shaped pytree.
 
@@ -171,15 +199,22 @@ def market_gradient(
         key: PRNG key (required for ``method="mc"``).
         mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
             ``Reverse()``).
+        dynamic_config: Dynamic numerical state for every price (the PDE
+            grid). ``None``: for ``Forward`` / ``FiniteDifference`` the
+            route's own is built once at ``market`` and held fixed
+            (:func:`~valax.core.pricing.build_dynamic_config`); ``Reverse``
+            builds it per price, as ``price()`` does.
 
     Returns:
         A ``MarketState`` gradient pytree.
     """
     mode = resolve_mode(mode)
+    dc = _frozen(instrument, model, market, method, config, dynamic_config, mode)
 
     def fn(m: MarketState) -> Float[Array, ""]:
         return _price_scalar(
-            instrument, model, m, method=method, config=config, key=key
+            instrument, model, m, method=method, config=config, key=key,
+            dynamic_config=dc,
         )
 
     if type(mode) is Reverse:
@@ -197,6 +232,7 @@ def model_gradient(
     config: Any = None,
     key: Any = None,
     mode: SensitivityMode | None = None,
+    dynamic_config: Any = None,
 ) -> Any:
     """``∇`` of the price w.r.t. the model parameters (model greeks).
 
@@ -209,6 +245,9 @@ def model_gradient(
         key: PRNG key (required for ``method="mc"``).
         mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
             ``Reverse()``).
+        dynamic_config: Dynamic numerical state for every price; ``None``:
+            built once at the base point for ``Forward`` /
+            ``FiniteDifference`` (see :func:`market_gradient`).
 
     Returns:
         A model-shaped gradient pytree (e.g. ``grad.vol``, ``grad.v0``).
@@ -224,9 +263,13 @@ def model_gradient(
             "curve sensitivities."
         )
 
+    mode = resolve_mode(mode)
+    dc = _frozen(instrument, model, market, method, config, dynamic_config, mode)
+
     def fn(mod: Any) -> Float[Array, ""]:
         return _price_scalar(
-            instrument, mod, market, method=method, config=config, key=key
+            instrument, mod, market, method=method, config=config, key=key,
+            dynamic_config=dc,
         )
 
     return gradient(mode, fn, model)
@@ -290,6 +333,7 @@ def spot_delta(
     config: Any = None,
     key: Any = None,
     mode: SensitivityMode | None = None,
+    dynamic_config: Any = None,
 ) -> Float[Array, ""]:
     """``∂price/∂spot`` for the instrument's underlying.
 
@@ -307,6 +351,9 @@ def spot_delta(
         key: PRNG key (MC only).
         mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
             ``Reverse()``).
+        dynamic_config: Dynamic numerical state for every price; ``None``:
+            built once at the base point for ``Forward`` /
+            ``FiniteDifference`` (see :func:`market_gradient`).
 
     Returns:
         The spot delta.
@@ -318,15 +365,18 @@ def spot_delta(
     aid = asset_id if asset_id is not None else underlying_id_of(instrument)
     if type(mode) is Reverse:
         grad = market_gradient(
-            instrument, model, market, method=method, config=config, key=key
+            instrument, model, market, method=method, config=config, key=key,
+            dynamic_config=dynamic_config,
         )
         return _lookup_asset_grad(grad.spots, market.spots, aid)
 
+    dc = _frozen(instrument, model, market, method, config, dynamic_config, mode)
     spec = _market_filter(market, {"spots": (_asset_key(market.spots, aid),)})
     grad = gradient(
         mode,
         lambda m: _price_scalar(
-            instrument, model, m, method=method, config=config, key=key
+            instrument, model, m, method=method, config=config, key=key,
+            dynamic_config=dc,
         ),
         market,
         spec,
@@ -344,6 +394,7 @@ def curve_pillar_deltas(
     config: Any = None,
     key: Any = None,
     mode: SensitivityMode | None = None,
+    dynamic_config: Any = None,
 ) -> Float[Array, " n_pillars"]:
     """``∂price/∂DF(pillar)`` for one curve — the raw key-rate sensitivity.
 
@@ -365,6 +416,9 @@ def curve_pillar_deltas(
         key: PRNG key (MC only).
         mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
             ``Reverse()``).
+        dynamic_config: Dynamic numerical state for every price; ``None``:
+            built once at the base point for ``Forward`` /
+            ``FiniteDifference`` (see :func:`market_gradient`).
 
     Returns:
         The per-pillar discount-factor sensitivities.
@@ -373,15 +427,18 @@ def curve_pillar_deltas(
     cid = curve_id if curve_id is not None else discount_id_of(instrument)
     if type(mode) is Reverse:
         grad = market_gradient(
-            instrument, model, market, method=method, config=config, key=key
+            instrument, model, market, method=method, config=config, key=key,
+            dynamic_config=dynamic_config,
         )
         return _lookup_curve_grad(grad.curves, market.curves, cid).discount_factors
 
+    dc = _frozen(instrument, model, market, method, config, dynamic_config, mode)
     spec = _market_filter(market, {"curves": (_curve_key(market.curves, cid),)})
     grad = gradient(
         mode,
         lambda m: _price_scalar(
-            instrument, model, m, method=method, config=config, key=key
+            instrument, model, m, method=method, config=config, key=key,
+            dynamic_config=dc,
         ),
         market,
         spec,
@@ -426,6 +483,7 @@ def dual_delta(
     config: Any = None,
     key: Any = None,
     mode: SensitivityMode | None = None,
+    dynamic_config: Any = None,
 ) -> Float[Array, ""]:
     """``∂price/∂strike`` — a contract greek (§6.1).
 
@@ -438,6 +496,9 @@ def dual_delta(
         key: PRNG key (MC only).
         mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
             ``Reverse()``).
+        dynamic_config: Dynamic numerical state for every price; ``None``:
+            built once at the base point for ``Forward`` /
+            ``FiniteDifference`` (see :func:`market_gradient`).
 
     Returns:
         The dual delta.
@@ -451,11 +512,13 @@ def dual_delta(
             f"strike sensitivity."
         )
     mode = resolve_mode(mode)
+    dc = _frozen(instrument, model, market, method, config, dynamic_config, mode)
 
     def fn(strike: Float[Array, ""]) -> Float[Array, ""]:
         inst = eqx.tree_at(lambda i: i.strike, instrument, strike)
         return _price_scalar(
-            inst, model, market, method=method, config=config, key=key
+            inst, model, market, method=method, config=config, key=key,
+            dynamic_config=dc,
         )
 
     if type(mode) is Reverse:
@@ -481,6 +544,7 @@ def theta(
     key: Any = None,
     dt: float = 1.0 / 365.0,
     mode: SensitivityMode | None = None,
+    dynamic_config: Any = None,
 ) -> Float[Array, ""]:
     r"""Calendar theta ``dV/dt`` — value change per unit time passing (§6.2).
 
@@ -492,12 +556,15 @@ def theta(
       ``theta = -jax.grad(price, expiry)`` (exact autodiff; ``Reverse()``).
     * **pde / mc** — ``expiry`` also fixes the time-grid / step count (a static
       discretisation you cannot differentiate through), so a finite-difference
-      calendar bump ``(V(T - dt) - V(T)) / dt`` is used instead — the same
-      formula as ``FiniteDifference(rel_step=0, abs_step=dt,
-      scheme="backward")``.
+      calendar bump ``(V(T - dt) - V(T)) / dt`` is used instead — the
+      formula of ``FiniteDifference(rel_step=0, abs_step=dt,
+      scheme="backward")``, with each price building its own grid.
 
     An explicit ``mode`` overrides the rule: ``theta = -∂V/∂T`` taken in that
-    mode, for every method (``dt`` is then unused).
+    mode, for every method (``dt`` is then unused). ``Forward`` and
+    ``FiniteDifference`` hold the PDE grid at the base expiry, so an
+    explicit backward difference of step ``dt`` differs from the default
+    bump by the grid's own move.
 
     Args:
         instrument: An instrument carrying a smooth ``expiry`` float.
@@ -510,6 +577,11 @@ def theta(
             ``mode`` is ``None``.
         mode: How to differentiate (:mod:`valax.greeks.modes`); ``None``
             applies the method rule above.
+        dynamic_config: Dynamic numerical state for every price. With an
+            explicit ``Forward`` / ``FiniteDifference`` mode and ``None``
+            here, the grid is built once at the base expiry and held fixed
+            (see :func:`market_gradient`); the ``mode=None`` rule passes it
+            through unchanged.
 
     Returns:
         The theta.
@@ -532,11 +604,13 @@ def theta(
 
     if mode is not None:
         mode = resolve_mode(mode)
+        dc = _frozen(instrument, model, market, resolved, config, dynamic_config, mode)
 
         def fn_mode(t: Float[Array, ""]) -> Float[Array, ""]:
             inst = eqx.tree_at(lambda i: i.expiry, instrument, t)
             return _price_scalar(
-                inst, model, market, method=resolved, config=config, key=key
+                inst, model, market, method=resolved, config=config, key=key,
+                dynamic_config=dc,
             )
 
         return -gradient(mode, fn_mode, _as_inexact(expiry))
@@ -552,11 +626,13 @@ def theta(
 
     # PDE / MC: finite-difference calendar bump (static time grid).
     base = _price_scalar(
-        instrument, model, market, method=resolved, config=config, key=key
+        instrument, model, market, method=resolved, config=config, key=key,
+        dynamic_config=dynamic_config,
     )
     inst = eqx.tree_at(lambda i: i.expiry, instrument, expiry - dt)
     bumped = _price_scalar(
-        inst, model, market, method=resolved, config=config, key=key
+        inst, model, market, method=resolved, config=config, key=key,
+        dynamic_config=dynamic_config,
     )
     return (bumped - base) / dt
 
@@ -603,6 +679,7 @@ def market_risk(
     config: Any = None,
     key: Any = None,
     mode: SensitivityMode | None = None,
+    dynamic_config: Any = None,
 ) -> MarketRisk:
     """One backward pass: the price's sensitivity to each declared entry.
 
@@ -626,6 +703,9 @@ def market_risk(
         key: PRNG key (MC only).
         mode: How to differentiate (:mod:`valax.greeks.modes`; ``None``:
             ``Reverse()``).
+        dynamic_config: Dynamic numerical state for every price; ``None``:
+            built once at the base point for ``Forward`` /
+            ``FiniteDifference`` (see :func:`market_gradient`).
 
     Returns:
         A :class:`MarketRisk`.
@@ -634,10 +714,12 @@ def market_risk(
 
     mode = resolve_mode(mode)
     declared = declared_entries(instrument, model, market)
+    dc = _frozen(instrument, model, market, method, config, dynamic_config, mode)
 
     def fn(m: MarketState) -> Float[Array, ""]:
         return _price_scalar(
-            instrument, model, m, method=method, config=config, key=key
+            instrument, model, m, method=method, config=config, key=key,
+            dynamic_config=dc,
         )
 
     if type(mode) is Reverse:
@@ -673,6 +755,7 @@ def market_greeks(
     key: Any = None,
     include_theta: bool = True,
     mode: SensitivityMode | None = None,
+    dynamic_config: Any = None,
 ) -> dict[str, Float[Array, ""]]:
     """Price plus the common named greeks in as few passes as possible.
 
@@ -693,14 +776,20 @@ def market_greeks(
         include_theta: Whether to compute theta (extra pricing passes).
         mode: How to differentiate (:mod:`valax.greeks.modes`), passed to
             every greek; ``None`` keeps :func:`theta`'s method rule.
+        dynamic_config: Dynamic numerical state for every price; ``None``:
+            built once at the base point for ``Forward`` /
+            ``FiniteDifference`` and shared by every greek.
 
     Returns:
         A dict with ``price`` and whichever of ``delta`` / ``vega`` / ``rho``
         / ``dividend_rho`` / ``theta`` apply.
     """
+    dc = _frozen(instrument, model, market, method, config, dynamic_config,
+                 None if mode is None else resolve_mode(mode))
     result: dict[str, Float[Array, ""]] = {}
     result["price"] = _price_scalar(
-        instrument, model, market, method=method, config=config, key=key
+        instrument, model, market, method=method, config=config, key=key,
+        dynamic_config=dc,
     )
 
     if market.spots:
@@ -708,6 +797,7 @@ def market_greeks(
             result["delta"] = spot_delta(
                 instrument, model, market,
                 method=method, config=config, key=key, mode=mode,
+                dynamic_config=dc,
             )
         except KeyError:
             pass
@@ -715,7 +805,7 @@ def market_greeks(
     if model is not None:
         mgrad = model_gradient(
             instrument, model, market, method=method, config=config, key=key,
-            mode=mode,
+            mode=mode, dynamic_config=dc,
         )
         for name, field in (
             ("vega", "vol"),
@@ -729,7 +819,7 @@ def market_greeks(
     if include_theta and getattr(instrument, "expiry", None) is not None:
         result["theta"] = theta(
             instrument, model, market, method=method, config=config, key=key,
-            mode=mode,
+            mode=mode, dynamic_config=dc,
         )
 
     return result

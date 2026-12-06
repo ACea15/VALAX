@@ -217,19 +217,18 @@ spots, including second order and cross terms. Mark slow cases
 Include theta (by `mode=Reverse()` against the closed form and an FD study
 on frozen numerics) in the Greeks axis.
 
-**Step 1b — Non-differentiable fields, declared at the field (user,
-2026-12-06; roadmap § 5.9, first item).** Do before Step 2, because Step 2's
-explicit grid is the first array field that must never carry a gradient.
-Convention: hashable settings stay `eqx.field(static=True)`; integer data is
-non-differentiable by dtype; array fields that must not be differentiated
-get a marker in their field definition (metadata, read by one VALAX filter),
-and the code reading them applies `lax.stop_gradient` (so raw `jax.grad` is
-safe as well). `valax.greeks.modes` excludes marked leaves by default; a test
-walks the public modules and fails on an unmarked numerical array. Leaves
-that are differentiable but not risk factors are fine: naming and dropping is
-the reporting layer's job, not the field's. Open: the metadata key and the
-helper (`frozen_field()`?), and whether `eqx.filter_grad` callers outside
-`valax.greeks` (quote risk, calibration) should go through the same filter.
+**Step 1b — deferred (user, 2026-12-06; roadmap § 5.9, "Coordinate arrays
+in market and model objects (explore later)").** Not a prerequisite of
+Step 2: the explicit PDE grid lives on `PDEConfig`, which the sensitivity
+layer never differentiates, so `stop_gradient` where it is read is enough;
+`static=True` cannot hold it (arrays are unhashable, a static value keys
+compilation, and grids are built under `jit`). What remains is the float
+array leaves that *place* market / model objects (surface strikes /
+expiries / tenors, leverage grids, piecewise-σ `volatility_times`): reverse
+mode differentiates them and `FiniteDifference` bumps them. Accepted for now
+(a sensitivity to a coordinate is well defined; the reporting layer can drop
+it). Explore later: what a bumped coordinate does at a `bucket_index` /
+interpolation axis, and whether to mark them in the field definition.
 
 **Step 2 — PDE fix. Design decided (with the user, 2026-12-05;
 `docs/architecture/jax-patterns.md` § 7.3):**
@@ -245,11 +244,36 @@ explicit grid field vs a reference point). `stop_gradient` alone fixes AD but
 leaves bumps moving the grid (bumped gamma → 0 today); the explicit grid
 fixes bumps.
 Expiry is a placement input too (`x_width ∝ vol·√T`), so this step also
-cleans PDE theta by autodiff (Step 5c). The explicit grid is a Step 1b
-non-differentiable field.
+cleans PDE theta by autodiff (Step 5c).
 Resolve open question 1 before merging. Acceptance: § 6.4's PDE row all green
 (volga < 1%), existing PDE / QuantLib comparison tests unchanged, prices
 bit-identical.
+
+**Status 2026-12-06 — Step 2 done for the equity recipes.** Design changed
+with the user from "array field on the config" / "static anchor" to a
+separate **dynamic config** (`price(..., dynamic_config=...)`): `config`
+stays all static (hashed, compared on `PricingResult.config` and calibration
+provenance, compilation key), `dynamic_config` is traced, never-differentiated
+data (`PDEDynamicConfig(grid, vanilla_grid)`; `key` is the MC analogue).
+Implemented: (1) `stop_gradient` on spot, vol and expiry in
+`uniform_log_spot_grid` and the barrier half-width (barrier edge live); (2)
+equity recipes split into a registered grid builder (`register_grid`) and a
+solve that takes `dynamic_config` (validated before tracing: increasing,
+covers the read-off, barrier edge on the barrier, Grid2D for Heston);
+`pde_price(grid=)`; `build_dynamic_config` in `valax.core`; routes without a
+grid refuse one (analytic, lattice, MC, short-rate PDE); (3) the sensitivity
+layer passes a dynamic config to every price and builds one at the base point
+for `Forward` / `FiniteDifference`. Evidence: 108 prices across all equity
+recipes bit-identical before / after; frozen config at the base point
+reproduces the price bit for bit (every recipe); PDE volga at 70 114.516
+(300×200) / 114.533 (600×400), vega 8.618 / 8.6186; all PDE autodiff Greeks
+within 3.3e-4 over spots 70–130 (§ 6.4); PDE FD delta = AD to 5e-9; bumped
+gamma on the frozen grid converges to AD (moving grid → 0); engine matrix: a
+"PDE, frozen grid" row is `ok` / bump `ok` in all 18 cells, the per-price-grid
+row `ok` by autodiff with bump wrong for gamma / vanna / volga (by design).
+Open question 1 answered: the vega claim came with the gamma fix (commit
+`398f94dc`), which added gamma tests only; the claim is corrected. Open:
+short-rate grids (roadmap § 5.8 "PDE: the short-rate grids", Step 4).
 
 **Step 2b — PDE gamma from the read-off.** Spot Greeks on a fixed grid are
 derivatives of `read_off_1d` (a C¹ cubic Hermite), so gamma's error jumps at
@@ -348,10 +372,11 @@ its evidence), the open rows in `docs/theory/gradients.md` § 2, the scripts
 the header to "fixed in …"), and flip the items in roadmap § 5.8 plus the
 caveat in its "Current State" Greeks row.
 
-**Sequence.** 0 (modes, done) → 1 harness → 1b field convention → 2 PDE
+**Sequence.** 0 (modes, done) → 1 harness (done) → 2 PDE
 (+ 2b gamma read-off) → 2c smoothing layer → 3 tree → 4 audit → 5 MC second
 order → 5c theta → 6 docs (as each step lands, not at the end — the § 6.4
-self-checks force it). Separately, not part of this plan: the dispatch
+self-checks force it). Deferred: 1b (coordinate arrays, explore later).
+Separately, not part of this plan: the dispatch
 change (exact-type dispatch, tuple `register_pricer`, rule rewording in
 CONTRIBUTING § 2.7 / AGENTS.md).
 
@@ -363,8 +388,9 @@ of pytrees, so the gradient over `(instrument, model, market)` *is* the full
 risk; names are a separate reporting layer. Principles:
 
 - Differentiate every differentiable leaf. A leaf that is not a risk factor
-  is harmless (the reporting layer maps or drops it); a leaf that must not
-  be differentiated is declared in its field definition (Step 1b).
+  is harmless (the reporting layer maps or drops it), coordinates included
+  (Step 1b, deferred); numerical configuration stays on the engine config,
+  out of the differentiated trees.
 - Labels come from key paths (`tree_flatten_with_path`), reusing the
   `KeyedFactorLayout` identifiers rather than a second flattening.
 - Trader factors (buckets, quotes, units, zero rates vs DFs, tenor-stable
