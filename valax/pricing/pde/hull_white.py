@@ -29,8 +29,10 @@ marching
 back from the terminal condition. Two properties make this the right
 coordinate: the drift and diffusion are time-independent (so the mesh can be
 built once), and the state starts exactly at the origin (so the price is always
-read off at ``x = 0`` — no moving read-off point, and no ``stop_gradient``
-scaffolding of the kind the equity recipes need).
+read off at ``x = 0`` — no moving read-off point). The mesh's width is sized by
+the state's standard deviation at the horizon, which is detached from autodiff
+(:func:`~valax.pricing.pde.grids.centred_state_grid`), and a fixed grid can be
+passed in as ``dynamic_config.grid``.
 
 Boundaries
 ----------
@@ -124,9 +126,14 @@ from valax.models.hull_white import (
 )
 from valax.pricing.pde.boundary import apply_linearity_bc_1d, zero_boundary
 from valax.pricing.pde.coefficients import hw_operator_stack
-from valax.pricing.pde.config import PDEConfig
-from valax.pricing.pde.dispatch import PDEResult, register
-from valax.pricing.pde.grids import Grid1D, centred_state_grid, read_off_1d
+from valax.pricing.pde.config import PDEConfig, PDEDynamicConfig, given_grid
+from valax.pricing.pde.dispatch import PDEResult, register, register_grid
+from valax.pricing.pde.grids import (
+    Grid1D,
+    centred_state_grid,
+    check_state_grid,
+    read_off_1d,
+)
 from valax.pricing.multicurve import (
     model_swap_leg_basis,
     model_tenor_basis,
@@ -140,6 +147,7 @@ from valax.pricing.pde.rates_payoffs import (
     coupon_values_by_level,
     exercisable_terminal_and_event,
     exercise_obstacle_by_level,
+    short_rate_horizon,
     snap_to_levels,
     swap_tail_values,
 )
@@ -188,6 +196,16 @@ def _coupon_bond_values(
     return discounts @ cashflows
 
 
+def _hw_grid(
+    model: HullWhiteModel, config: PDEConfig, horizon: Float[Array, ""]
+) -> Grid1D:
+    """The state grid: ``spot_range`` std devs of ``x`` at the horizon."""
+    std_dev = jnp.sqrt(hw_short_rate_variance(model, horizon))
+    return centred_state_grid(
+        std_dev, n=config.n_spot, half_width=config.spot_range
+    )
+
+
 def _solve_hull_white(
     model: HullWhiteModel,
     config: PDEConfig,
@@ -199,6 +217,7 @@ def _solve_hull_white(
             Optional[Callable[[Int[Array, ""], Float[Array, " n"]], Float[Array, " n"]]],
         ],
     ],
+    grid: Grid1D | None = None,
 ) -> Float[Array, ""]:
     """Run the Hull-White backward sweep and read the price off at ``x = 0``.
 
@@ -212,14 +231,16 @@ def _solve_hull_white(
             optional discrete-event hook. Both usually need node-level data
             (analytic bond prices at the grid coordinates), which is why they
             are built here rather than passed in ready-made.
+        grid: The state grid to solve on (a passed-in
+            ``dynamic_config.grid``); ``None`` builds it from the model.
 
     Returns:
         The price at the curve reference date.
     """
-    std_dev = jnp.sqrt(hw_short_rate_variance(model, horizon))
-    grid = centred_state_grid(
-        std_dev, n=config.n_spot, half_width=config.spot_range
-    )
+    if grid is None:
+        grid = _hw_grid(model, config, horizon)
+    else:
+        grid = check_state_grid(grid, two_d=False)
     operator = apply_linearity_bc_1d(
         hw_operator_stack(model, grid, expiry=horizon, n_time=config.n_time),
         grid,
@@ -293,13 +314,9 @@ def _coupon_values_by_level(
     )
 
 
-def _bond_horizon(bond, model: HullWhiteModel) -> Float[Array, ""]:
-    """Year fraction from the curve reference date to the bond's maturity."""
-    return year_fraction(
-        model.initial_curve.reference_date,
-        bond.payment_dates[-1],
-        bond.day_count,
-    )
+def _horizon(instrument, model: HullWhiteModel) -> Float[Array, ""]:
+    """The instrument's sweep horizon from the model curve's reference date."""
+    return short_rate_horizon(instrument, model.initial_curve.reference_date)
 
 
 def _callable_style_price(
@@ -310,6 +327,7 @@ def _callable_style_price(
     exercise_prices: Float[Array, " m"],
     *,
     is_call: bool,
+    grid: Grid1D | None = None,
 ) -> Float[Array, ""]:
     """Shared backward sweep for callable and puttable fixed-rate bonds.
 
@@ -325,11 +343,12 @@ def _callable_style_price(
             of face value.
         is_call: ``True`` for issuer-optimal (callable), ``False`` for
             holder-optimal (puttable).
+        grid: The state grid to solve on; ``None`` builds it.
 
     Returns:
         The dirty price at the curve reference date.
     """
-    horizon = _bond_horizon(bond, model)
+    horizon = _horizon(bond, model)
     dt = horizon / config.n_time
 
     strike_at_level = exercise_obstacle_by_level(
@@ -351,7 +370,7 @@ def _callable_style_price(
             smooth=config.smooth_payoff,
         )
 
-    return _solve_hull_white(model, config, horizon, build)
+    return _solve_hull_white(model, config, horizon, build, grid)
 
 
 def _swap_tail_values(
@@ -412,9 +431,24 @@ def _swap_tail_values(
 # ─────────────────────────────────────────────────────────────────────
 
 
+@register_grid(FixedRateBond, HullWhiteModel)
+@register_grid(CallableBond, HullWhiteModel)
+@register_grid(PuttableBond, HullWhiteModel)
+@register_grid(Swaption, HullWhiteModel)
+@register_grid(Caplet, HullWhiteModel)
+@register_grid(Cap, HullWhiteModel)
+@register_grid(BermudanSwaption, HullWhiteModel)
+def _hw_dynamic_config(*, instrument, model, config, discount_curve=None):
+    """The state grid every Hull-White recipe builds at these inputs."""
+    model = with_discount_curve(model, discount_curve)
+    return PDEDynamicConfig(
+        grid=_hw_grid(model, config, _horizon(instrument, model))
+    )
+
+
 @register(FixedRateBond, HullWhiteModel)
 def _fixed_rate_bond_hw(
-    *, instrument, model, config, discount_curve=None
+    *, instrument, model, config, discount_curve=None, dynamic_config=None
 ) -> PDEResult:
     """Option-free fixed-rate bond under Hull-White — the scheme's calibration.
 
@@ -424,12 +458,16 @@ def _fixed_rate_bond_hw(
     numerics (mesh, time-stepping, or the exact-fit shift), with no model risk
     mixed in.
 
+    Every Hull-White recipe takes a ``dynamic_config`` whose ``grid`` (a
+    :class:`~valax.pricing.pde.grids.Grid1D` in the centred state ``x``)
+    replaces the grid it would build.
+
     Optional market args:
         discount_curve: Curve to discount on; re-fits the model to it.
             Defaults to the model's own ``initial_curve``.
     """
     model = with_discount_curve(model, discount_curve)
-    horizon = _bond_horizon(instrument, model)
+    horizon = _horizon(instrument, model)
 
     def build(grid: Grid1D):
         coupons = _coupon_values_by_level(
@@ -440,12 +478,14 @@ def _fixed_rate_bond_hw(
         )
         return terminal, lambda level, values: values + coupons[level]
 
-    return PDEResult(price=_solve_hull_white(model, config, horizon, build))
+    return PDEResult(price=_solve_hull_white(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(CallableBond, HullWhiteModel)
 def _callable_bond_hw(
-    *, instrument, model, config, discount_curve=None
+    *, instrument, model, config, discount_curve=None, dynamic_config=None
 ) -> PDEResult:
     """Callable fixed-rate bond under Hull-White.
 
@@ -463,13 +503,14 @@ def _callable_bond_hw(
         instrument.call_dates,
         instrument.call_prices,
         is_call=True,
+        grid=given_grid(dynamic_config),
     )
     return PDEResult(price=price)
 
 
 @register(PuttableBond, HullWhiteModel)
 def _puttable_bond_hw(
-    *, instrument, model, config, discount_curve=None
+    *, instrument, model, config, discount_curve=None, dynamic_config=None
 ) -> PDEResult:
     """Puttable fixed-rate bond under Hull-White.
 
@@ -487,13 +528,15 @@ def _puttable_bond_hw(
         instrument.put_dates,
         instrument.put_prices,
         is_call=False,
+        grid=given_grid(dynamic_config),
     )
     return PDEResult(price=price)
 
 
 @register(Swaption, HullWhiteModel)
 def _swaption_hw(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """European swaption under Hull-White via finite differences.
 
@@ -515,11 +558,7 @@ def _swaption_hw(
         instrument.expiry_date,
         instrument.fixed_dates,
     )
-    horizon = year_fraction(
-        model.initial_curve.reference_date,
-        instrument.expiry_date,
-        instrument.day_count,
-    )
+    horizon = _horizon(instrument, model)
 
     def build(grid: Grid1D):
         swap = _swap_tail_values(
@@ -535,7 +574,9 @@ def _swaption_hw(
         )
         return positive_part(swap, config.smooth_payoff), None
 
-    return PDEResult(price=_solve_hull_white(model, config, horizon, build))
+    return PDEResult(price=_solve_hull_white(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 def _hw_discount_factor(model, grid):
@@ -553,7 +594,8 @@ def _hw_discount_factor(model, grid):
 
 @register(Caplet, HullWhiteModel)
 def _caplet_hw(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """Caplet / floorlet under Hull-White via finite differences.
 
@@ -571,7 +613,7 @@ def _caplet_hw(
     model = with_discount_curve(model, discount_curve)
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    horizon = year_fraction(reference_date, instrument.fixing_date, day_count)
+    horizon = _horizon(instrument, model)
     end_time = year_fraction(reference_date, instrument.end_date, day_count)
     tau = year_fraction(instrument.start_date, instrument.end_date, day_count)
     basis = model_tenor_basis(
@@ -594,12 +636,15 @@ def _caplet_hw(
         )
         return terminal, None
 
-    return PDEResult(price=_solve_hull_white(model, config, horizon, build))
+    return PDEResult(price=_solve_hull_white(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(Cap, HullWhiteModel)
 def _cap_hw(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """Cap / floor under Hull-White via a single finite-difference sweep.
 
@@ -615,9 +660,7 @@ def _cap_hw(
     model = with_discount_curve(model, discount_curve)
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    horizon = year_fraction(
-        reference_date, instrument.fixing_dates[-1], day_count
-    )
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
     basis = model_tenor_basis(
         model,
@@ -646,12 +689,15 @@ def _cap_hw(
         terminal = caplet_vals[config.n_time]
         return terminal, lambda level, values: values + caplet_vals[level]
 
-    return PDEResult(price=_solve_hull_white(model, config, horizon, build))
+    return PDEResult(price=_solve_hull_white(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(BermudanSwaption, HullWhiteModel)
 def _bermudan_swaption_hw(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """Bermudan swaption under Hull-White via finite differences.
 
@@ -678,9 +724,7 @@ def _bermudan_swaption_hw(
     day_count = instrument.day_count
     n_exercise = instrument.exercise_dates.shape[0]
 
-    horizon = year_fraction(
-        reference_date, instrument.exercise_dates[-1], day_count
-    )
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
     levels = snap_to_levels(
         instrument.exercise_dates, reference_date, day_count, dt, config.n_time
@@ -722,4 +766,6 @@ def _bermudan_swaption_hw(
             tail_values(grid), levels, config.n_time, config.smooth_payoff
         )
 
-    return PDEResult(price=_solve_hull_white(model, config, horizon, build))
+    return PDEResult(price=_solve_hull_white(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))

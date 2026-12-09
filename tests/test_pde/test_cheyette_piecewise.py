@@ -25,7 +25,7 @@ import pytest
 
 from valax.core.binding import bind_curves
 from valax.core.market_state import MarketState
-from valax.core.pricing import price
+from valax.core.pricing import build_dynamic_config, price
 from valax.curves.discount import DiscountCurve
 from valax.dates.daycounts import ymd_to_ordinal
 from valax.instruments.rates import BermudanSwaption, Swaption
@@ -220,11 +220,17 @@ class TestGeneralPath:
             cheyette_exact_operator_2d(model, grid)
 
     def test_frozen_gradient_matches_fd(self):
+        """Bucket vegas vs central differences on the base-point grid (the
+        grid's width is detached from autodiff, so a grid rebuilt per bump
+        would add its own move: 2.0e-4 relative on the first bucket)."""
         sw = SWAPTIONS["3Yx4Y_receiver"]
+        grid = build_dynamic_config(sw, _cheyette(0.5), MARKET, method="pde",
+                                    config=CFG_1D_FAST)
 
-        def f(v):
+        def f(v, dynamic_config=None):
             m = eqx.tree_at(lambda x: x.volatility, _cheyette(0.5), v)
-            return price(sw, m, MARKET, method="pde", config=CFG_1D_FAST).price
+            return price(sw, m, MARKET, method="pde", config=CFG_1D_FAST,
+                         dynamic_config=dynamic_config).price
 
         v = jnp.asarray(VOLS)
         grad = np.asarray(jax.grad(f)(v))
@@ -232,12 +238,13 @@ class TestGeneralPath:
         h = 1e-6
         bucket_starts = (0.0,) + STEP_YEARS
         for i in range(len(VOLS)):
-            fd = (float(f(v.at[i].add(h))) - float(f(v.at[i].add(-h)))) / (2 * h)
+            fd = (float(f(v.at[i].add(h), grid))
+                  - float(f(v.at[i].add(-h), grid))) / (2 * h)
             if bucket_starts[i] >= 3.0:
                 # Buckets starting at or after the 3Y expiry have no effect.
                 assert grad[i] == 0.0 and fd == 0.0
             else:
-                assert grad[i] == pytest.approx(fd, rel=1e-4)
+                assert grad[i] == pytest.approx(fd, rel=1e-6)
 
     def test_filter_jit_smoke(self):
         sw = SWAPTIONS["3Yx4Y_receiver"]

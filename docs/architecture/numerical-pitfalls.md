@@ -43,7 +43,7 @@ diverges: the point is to *observe* the failure, not to avoid it.
 | [`01_sabr_vol_convention_mismatch.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/01_sabr_vol_convention_mismatch.py) | — (calibration-convention mismatch; no PDE counterpart here) |
 | [`02_where_guard_kills_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/02_where_guard_kills_the_derivative.py) | [entry 5](#5-a-value-correct-guard-with-no-derivative-jnpwhere-on-a-removable-singularity) |
 | [`03_unrolled_series_compile_time.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/03_unrolled_series_compile_time.py) | [entry 6](#6-graph-size-is-a-cost-an-unrolled-series-made-a-gradient-compile-for-seven-minutes) |
-| [`04_moving_mesh_breaks_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/04_moving_mesh_breaks_the_derivative.py) | [entry 7](#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input) (fixed for the equity PDE; open for the tree) |
+| [`04_moving_mesh_breaks_the_derivative.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/04_moving_mesh_breaks_the_derivative.py) | [entry 7](#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input) (fixed for every PDE; open for the trees) |
 | [`05_pathwise_second_derivative_of_a_kink.py`](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/05_pathwise_second_derivative_of_a_kink.py) | [entry 8](#8-making-a-second-derivative-run-is-not-making-it-right-pathwise-greeks-of-a-kink) (open) |
 
 ---
@@ -730,10 +730,11 @@ compile timings and the broadcast trick, is
 
 ## 7. Autodiff differentiates the function you wrote: a mesh that moves with the input
 
-**Status: fixed for the equity PDE (2026-12); open for the CRR tree and the
-short-rate meshes.** The equity grid builders now detach every input that
-places the grid, and the grid can be passed in and held fixed for bumps
-(`PDEDynamicConfig`, `build_dynamic_config`; see *The fix* below).
+**Status: fixed for every PDE — equity, Heston and short-rate (2026-12);
+open for the CRR and Hull-White trees.** The grid builders now detach every
+input that places or sizes the grid, and the grid can be passed in and held
+fixed for bumps and recalibrations (`PDEDynamicConfig`,
+`build_dynamic_config`; see *The fix* below).
 The symptom, diagnosis and measurements below are kept as found. Tree
 gamma, vanna and volga are still not reliable by autodiff *or* by a converged
 bump; the current state of every engine is
@@ -861,17 +862,28 @@ to the node spacing, not a converged derivative.
       shocks a grid fixed at the base inputs must be wide enough, or rebuilt
       per scenario; that is valuation, not differentiation, so rebuilding
       (passing no grid) is fine there.
-- **PDE (open): the short-rate recipes** size `centred_state_grid` from the
-  model's σ and build it themselves; they refuse a passed grid until
-  migrated ([roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)).
+- **PDE (applied to the short-rate recipes).** Their grids are anchored at
+  the origin, but sized by the state's standard deviation — σ and the mean
+  reversions — so they stretched as those moved. `centred_state_grid` now
+  detaches that size (and the exact-`y` grid its accumulator axis): volga of
+  an in-the-money Hull-White 2Y×5Y payer at 150 / 300 / 600 nodes was
+  139.24 / 140.76 / 139.38 (exact 138.89), and is 138.93 / 138.93 / 138.92.
+  Every short-rate recipe takes `dynamic_config`. A calibration that prices
+  its basket on a PDE is a function of grids too: hold them fixed for a
+  bumped recalibration (`swaption_basket_node(dynamic_configs=)`), or the
+  difference measures the grids' move (Cheyette quote risk: 1.2e-3 relative
+  off the adjoint with rebuilt grids, 5.3e-6 on fixed ones).
 - **Tree:** a lattice centred on a constant reference spot with an
   interpolated read-off (which makes it a fixed-grid scheme), a smoothed
   terminal payoff, or documented bump Greeks with a bump wider than the node
   spacing $S\sigma\sqrt{T/n}$ and the bias that implies.
-- **Audit the other meshes sized by a differentiated input:** the barrier
-  recipe's half-width (proportional to the model vol), `centred_state_grid`
-  for the short-rate PDEs, and the Hull-White tree's $\Delta x = \sigma\sqrt{3\,\Delta t}$,
-  whose bucketed vega feeds per-trade calibration risk.
+- **The other meshes sized by a differentiated input:** the barrier
+  recipe's half-width and `centred_state_grid` are detached (above). The
+  Hull-White tree's $\Delta x = \sigma\sqrt{3\,\Delta t}$ is open: its volga
+  one point in the money is 3.7% low and does not converge, while vega and
+  $\partial V/\partial a$ are right
+  ([Greeks § 6.5](../theory/greeks.md#65-which-greeks-to-trust-per-engine),
+  [roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)).
 
 ### The generalisable lesson
 

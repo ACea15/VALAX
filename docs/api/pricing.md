@@ -532,10 +532,12 @@ recipes) if the pair is unregistered.
 
 ### Dynamic config: the grid as an input
 
-The equity recipes (Black-Scholes European, American, digital and barrier;
-local vol; Heston) solve on a grid passed in when given one, and register the
-builder of the grid they would build themselves. The short-rate recipes still
-build their own grid and refuse one. Why the grid is a dynamic input and not
+Every PDE recipe — Black-Scholes European, American, digital and barrier;
+local vol; Heston; Hull-White, G2++ and Cheyette 1F / 2F — solves on a grid
+passed in when given one, and registers the builder of the grid it would
+build itself; the short-rate grids must contain the origin
+(`check_state_grid`). `cheyette_exact_price` takes one directly
+(`cheyette_exact_dynamic_config`). Why the grid is a dynamic input and not
 part of `PDEConfig`:
 [tutorial § 1](../guide/tutorial-unified-pricing.md#three-kinds-of-input-differentiated-static-dynamic);
 how to use it: [PDE guide § 4](../guide/pde.md#4-greeks-via-autodiff).
@@ -547,6 +549,10 @@ how to use it: [PDE guide § 4](../guide/pde.md#4-greeks-via-autodiff).
 ::: valax.pricing.pde.register_grid
 
 ::: valax.pricing.pde.grids.check_grid_1d
+
+::: valax.pricing.pde.grids.check_state_grid
+
+::: valax.pricing.pde.rates_payoffs.short_rate_horizon
 
 ### Configuration enums
 
@@ -648,6 +654,8 @@ per-step counterparts `cheyette_operator_rows_2d` and
 ::: valax.pricing.pde.cheyette.cheyette_exact_operator_rows
 
 ::: valax.pricing.pde.cheyette.cheyette_exact_price
+
+::: valax.pricing.pde.cheyette.cheyette_exact_dynamic_config
 
 ### Shared rates payoff layer
 

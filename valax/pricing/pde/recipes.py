@@ -76,7 +76,7 @@ from valax.pricing.pde.coefficients import (
     heston_operator_2d,
     lv_operator_stack,
 )
-from valax.pricing.pde.config import PDEDynamicConfig
+from valax.pricing.pde.config import PDEDynamicConfig, given_grid as _given_grid
 from valax.pricing.pde.dispatch import PDEResult, register, register_grid
 from valax.pricing.pde.exercise import penalty_solver
 from valax.pricing.pde.grids import (
@@ -102,13 +102,6 @@ def _bs_grid(instrument, model, config, spot):
     return uniform_log_spot_grid(
         spot, model.vol, instrument.expiry, n=config.n_spot, half_width=config.spot_range
     )
-
-
-def _given_grid(dynamic_config, field="grid"):
-    """The grid passed in ``dynamic_config.<field>``, or ``None``."""
-    if dynamic_config is None:
-        return None
-    return getattr(dynamic_config, field)
 
 
 def _log_spot_grid(dynamic_config, instrument, model, config, spot, field="grid"):

@@ -8,6 +8,17 @@ forms — except for entries listed in :data:`MIGRATED`, whose model was
 deliberately re-parameterised (G2++ / Cheyette-2F ``volatility_ratio``) and
 which are held to a stated relative tolerance instead.
 
+Eight PDE gradient entries were re-captured on 2026-12-06, when the
+short-rate grids' width was detached from autodiff (the grid no longer
+stretches with the parameters that size it; prices bit-identical):
+``hw.grad.pde_bermudan.{mean_reversion, volatility}``,
+``cheyette.grad.pde_frozen_payer.{mean_reversion, volatility}`` and
+``cheyette2f.grad.pde_frozen_payer.{mean_reversion_1, mean_reversion_2,
+volatility_1, volatility_2}`` — exactly the parameters that size a grid
+(the skews and correlations, which do not, were unchanged). Largest
+relative changes: 5.2e-3 (``cheyette2f ... volatility_2``), 1.1e-3
+(``cheyette ... volatility``), 4.4e-4 (``hw ... volatility``).
+
 The full recomputation takes ~25 s and is marked slow; the fast sibling
 recomputes the Hull-White model-level entries.
 """

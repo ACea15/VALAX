@@ -408,6 +408,37 @@ with the grid; `modelling_bias` for Cheyette, which `check_engine` binds to
 that grid). [Example 18](../examples.md#per-trade-g2-and-cheyette) compares
 the two G2++ bootstraps against a converged reference.
 
+**Checking quote risk by bump-and-recalibrate on a PDE.** A PDE price builds
+its grid from the model, and the grid's placement is detached from autodiff
+([PDE guide § 4](pde.md#the-grid-is-not-differentiated-and-can-be-held-fixed)),
+so the adjoint and autodiff quote risk are derivatives of *calibrate and
+price on fixed grids*. A full-recalibration finite difference must hold the
+same grids — the trade's, and the basket's when the basket is priced on the
+PDE too:
+
+```python
+from valax.calibration import basket_dynamic_configs
+from valax.core import build_dynamic_config
+
+base = calibrate_model(node, quotes, calibrated.market, fixed, strict=True).value
+grids = basket_dynamic_configs(basket, base, calibrated.market, method="pde", config=pde)
+frozen_node = swaption_basket_node(..., method="pde", config=pde,   # same arguments
+                                   dynamic_configs=grids)
+trade_grid = build_dynamic_config(trade, base, calibrated.market, method="pde", config=pde)
+
+def pv(q, p):
+    market = calibrate_market(chain, q, p).market
+    model = frozen_node.calibrate(q, market, p).value
+    return price(trade, model, market, method="pde", config=pde,
+                 dynamic_config=trade_grid).price
+```
+
+At the base inputs the frozen node lands on the base fit (within the
+solver's tolerance). With the grids rebuilt per bump the difference picks up
+their move: on the Cheyette per-trade fit, 1.2e-3 relative off the adjoint;
+held fixed, 5.3e-6 (calibration register,
+[per-trade basket](../applications/calibration-register.md#per-trade-short-rate-basket)).
+
 A target the earlier buckets already overprice has no root: the result is
 then not converged, `fit.root_cause_labels()` names that co-terminal, it and
 the later buckets hold NaN, and the buckets before it stay exact. What the

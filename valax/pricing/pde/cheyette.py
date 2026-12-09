@@ -58,7 +58,7 @@ from typing import Callable, Optional
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jax import Array
+from jax import Array, lax
 from jaxtyping import Float, Int
 
 from valax.dates.accrual import (
@@ -95,14 +95,21 @@ from valax.pricing.pde.boundary import (
     apply_linearity_bc_2d,
     zero_boundary,
 )
-from valax.pricing.pde.config import PDEConfig, PDEConfig2D, Scheme
-from valax.pricing.pde.dispatch import PDEResult, register
+from valax.pricing.pde.config import (
+    PDEConfig,
+    PDEConfig2D,
+    PDEDynamicConfig,
+    Scheme,
+    given_grid,
+)
+from valax.pricing.pde.dispatch import PDEResult, register, register_grid
 from valax.pricing.pde.g2pp import _phi_step_discounts
 from valax.pricing.pde.grids import (
     Grid1D,
     Grid2D,
     boundary_coords,
     centred_state_grid,
+    check_state_grid,
     read_off_1d,
     read_off_2d,
     uniform_linear_grid,
@@ -118,6 +125,7 @@ from valax.pricing.pde.rates_payoffs import (
     coupon_values_by_level,
     exercisable_terminal_and_event,
     exercise_obstacle_by_level,
+    short_rate_horizon,
     snap_to_levels,
     swap_tail_values,
 )
@@ -368,13 +376,9 @@ def _cheyette_swap_tail_values(
     )
 
 
-def _bond_horizon(bond, model) -> Float[Array, ""]:
-    """Year fraction from the curve reference date to the bond's maturity."""
-    return year_fraction(
-        model.initial_curve.reference_date,
-        bond.payment_dates[-1],
-        bond.day_count,
-    )
+def _horizon(instrument, model) -> Float[Array, ""]:
+    """The instrument's sweep horizon from the model curve's reference date."""
+    return short_rate_horizon(instrument, model.initial_curve.reference_date)
 
 
 def _cheyette_coupon_values_by_level(
@@ -426,11 +430,22 @@ def _cheyette_coupon_values_by_level(
     )
 
 
+def _cheyette_1f_grid(
+    model: CheyetteModel, config: PDEConfig, horizon: Float[Array, ""]
+) -> Grid1D:
+    r"""The centred grid: ``spot_range`` std devs of :math:`\sqrt{\bar y(T)}`."""
+    std_dev = jnp.sqrt(cheyette_y_gaussian(model, horizon))
+    return centred_state_grid(
+        std_dev, n=config.n_spot, half_width=config.spot_range
+    )
+
+
 def _solve_cheyette_1f(
     model: CheyetteModel,
     config: PDEConfig,
     horizon: Float[Array, ""],
     build: Callable[[Grid1D], tuple[Float[Array, " n"], Optional[_Event1D]]],
+    grid: Grid1D | None = None,
 ) -> Float[Array, ""]:
     r"""Run the frozen-``y`` 1F backward sweep and read off at :math:`\tilde x = 0`.
 
@@ -444,14 +459,16 @@ def _solve_cheyette_1f(
         config: 1-D grid configuration.
         horizon: Time to the last modelled date, in year fractions.
         build: Given the grid, returns ``(terminal, event_fn)``.
+        grid: The grid to solve on (a passed-in ``dynamic_config.grid``);
+            ``None`` builds it from the model.
 
     Returns:
         The price at the curve reference date.
     """
-    std_dev = jnp.sqrt(cheyette_y_gaussian(model, horizon))
-    grid = centred_state_grid(
-        std_dev, n=config.n_spot, half_width=config.spot_range
-    )
+    if grid is None:
+        grid = _cheyette_1f_grid(model, config, horizon)
+    else:
+        grid = check_state_grid(grid, two_d=False)
     operator = apply_linearity_bc_1d(
         cheyette_operator_stack(model, grid, expiry=horizon, n_time=config.n_time),
         grid,
@@ -478,9 +495,13 @@ def _callable_style_price_1f(
     exercise_prices: Float[Array, " m"],
     *,
     is_call: bool,
+    grid: Grid1D | None = None,
 ) -> Float[Array, ""]:
-    """Shared frozen-``y`` sweep for callable / puttable fixed-rate bonds."""
-    horizon = _bond_horizon(bond, model)
+    """Shared frozen-``y`` sweep for callable / puttable fixed-rate bonds.
+
+    ``grid``, if given, is the grid to solve on.
+    """
+    horizon = _horizon(bond, model)
     dt = horizon / config.n_time
     strike_at_level = exercise_obstacle_by_level(
         exercise_dates,
@@ -503,14 +524,35 @@ def _callable_style_price_1f(
             smooth=config.smooth_payoff,
         )
 
-    return _solve_cheyette_1f(model, config, horizon, build)
+    return _solve_cheyette_1f(model, config, horizon, build, grid)
 
 
 # ── Recipes (Tier 1, one factor) ──────────────────────────────────────
 
 
+@register_grid(FixedRateBond, CheyetteModel)
+@register_grid(CallableBond, CheyetteModel)
+@register_grid(PuttableBond, CheyetteModel)
+@register_grid(Swaption, CheyetteModel)
+@register_grid(Caplet, CheyetteModel)
+@register_grid(Cap, CheyetteModel)
+@register_grid(BermudanSwaption, CheyetteModel)
+def _cheyette_1f_dynamic_config(*, instrument, model, config):
+    """The centred grid every one-factor Cheyette recipe builds here.
+
+    Every one-factor recipe takes a ``dynamic_config`` whose ``grid`` (a
+    :class:`~valax.pricing.pde.grids.Grid1D` in :math:`\\tilde x`) replaces
+    the grid it would build.
+    """
+    return PDEDynamicConfig(
+        grid=_cheyette_1f_grid(model, config, _horizon(instrument, model))
+    )
+
+
 @register(FixedRateBond, CheyetteModel)
-def _fixed_rate_bond_cheyette(*, instrument, model, config) -> PDEResult:
+def _fixed_rate_bond_cheyette(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Option-free fixed-rate bond under one-factor Cheyette (frozen-``y``).
 
     The bond has no optionality, so the answer is fixed by the initial curve
@@ -519,7 +561,7 @@ def _fixed_rate_bond_cheyette(*, instrument, model, config) -> PDEResult:
     frozen accumulator no longer offsets the state convexity exactly); at
     :math:`\\beta = 0` it reprices to the scheme's ~1e-6 tolerance.
     """
-    horizon = _bond_horizon(instrument, model)
+    horizon = _horizon(instrument, model)
 
     def build(grid: Grid1D):
         coupons = _cheyette_coupon_values_by_level(
@@ -530,22 +572,22 @@ def _fixed_rate_bond_cheyette(*, instrument, model, config) -> PDEResult:
         )
         return terminal, lambda level, values: values + coupons[level]
 
-    return PDEResult(price=_solve_cheyette_1f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_1f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(Swaption, CheyetteModel)
-def _swaption_cheyette(*, instrument, model, config) -> PDEResult:
+def _swaption_cheyette(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """European swaption under one-factor Cheyette (frozen-``y``).
 
     Shares the entire discretisation with the Bermudan recipe below; a strike
     slice of these is where the skew :math:`\\beta` shows, which is what the
     calibrator fits.
     """
-    horizon = year_fraction(
-        model.initial_curve.reference_date,
-        instrument.expiry_date,
-        instrument.day_count,
-    )
+    horizon = _horizon(instrument, model)
 
     def build(grid: Grid1D):
         swap = _cheyette_swap_tail_values(
@@ -560,7 +602,9 @@ def _swaption_cheyette(*, instrument, model, config) -> PDEResult:
         )
         return positive_part(swap, config.smooth_payoff), None
 
-    return PDEResult(price=_solve_cheyette_1f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_1f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 def _cheyette_discount_factor_1f(model: CheyetteModel, grid: Grid1D):
@@ -574,7 +618,9 @@ def _cheyette_discount_factor_1f(model: CheyetteModel, grid: Grid1D):
 
 
 @register(Caplet, CheyetteModel)
-def _caplet_cheyette(*, instrument, model, config) -> PDEResult:
+def _caplet_cheyette(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Caplet / floorlet under one-factor Cheyette (frozen-``y``).
 
     A caplet is a European option on the accrual-end zero-coupon bond; a strike
@@ -583,7 +629,7 @@ def _caplet_cheyette(*, instrument, model, config) -> PDEResult:
     """
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    horizon = year_fraction(reference_date, instrument.fixing_date, day_count)
+    horizon = _horizon(instrument, model)
     end_time = year_fraction(reference_date, instrument.end_date, day_count)
     tau = year_fraction(instrument.start_date, instrument.end_date, day_count)
 
@@ -595,17 +641,19 @@ def _caplet_cheyette(*, instrument, model, config) -> PDEResult:
         )
         return terminal, None
 
-    return PDEResult(price=_solve_cheyette_1f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_1f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(Cap, CheyetteModel)
-def _cap_cheyette(*, instrument, model, config) -> PDEResult:
+def _cap_cheyette(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Cap / floor under one-factor Cheyette (frozen-``y``), single sweep."""
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    horizon = year_fraction(
-        reference_date, instrument.fixing_dates[-1], day_count
-    )
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
 
     def build(grid: Grid1D):
@@ -627,11 +675,15 @@ def _cap_cheyette(*, instrument, model, config) -> PDEResult:
         terminal = caplet_vals[config.n_time]
         return terminal, lambda level, values: values + caplet_vals[level]
 
-    return PDEResult(price=_solve_cheyette_1f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_1f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(BermudanSwaption, CheyetteModel)
-def _bermudan_swaption_cheyette(*, instrument, model, config) -> PDEResult:
+def _bermudan_swaption_cheyette(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Bermudan swaption under one-factor Cheyette (frozen-``y``).
 
     The headline exotic: no closed form, priced natively because exercise is a
@@ -643,9 +695,7 @@ def _bermudan_swaption_cheyette(*, instrument, model, config) -> PDEResult:
     day_count = instrument.day_count
     n_exercise = instrument.exercise_dates.shape[0]
 
-    horizon = year_fraction(
-        reference_date, instrument.exercise_dates[-1], day_count
-    )
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
     levels = snap_to_levels(
         instrument.exercise_dates, reference_date, day_count, dt, config.n_time
@@ -669,11 +719,15 @@ def _bermudan_swaption_cheyette(*, instrument, model, config) -> PDEResult:
             tails, levels, config.n_time, config.smooth_payoff
         )
 
-    return PDEResult(price=_solve_cheyette_1f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_1f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(CallableBond, CheyetteModel)
-def _callable_bond_cheyette(*, instrument, model, config) -> PDEResult:
+def _callable_bond_cheyette(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Callable fixed-rate bond under one-factor Cheyette (frozen-``y``)."""
     price = _callable_style_price_1f(
         instrument,
@@ -682,12 +736,15 @@ def _callable_bond_cheyette(*, instrument, model, config) -> PDEResult:
         instrument.call_dates,
         instrument.call_prices,
         is_call=True,
+        grid=given_grid(dynamic_config),
     )
     return PDEResult(price=price)
 
 
 @register(PuttableBond, CheyetteModel)
-def _puttable_bond_cheyette(*, instrument, model, config) -> PDEResult:
+def _puttable_bond_cheyette(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Puttable fixed-rate bond under one-factor Cheyette (frozen-``y``)."""
     price = _callable_style_price_1f(
         instrument,
@@ -696,6 +753,7 @@ def _puttable_bond_cheyette(*, instrument, model, config) -> PDEResult:
         instrument.put_dates,
         instrument.put_prices,
         is_call=False,
+        grid=given_grid(dynamic_config),
     )
     return PDEResult(price=price)
 
@@ -1023,11 +1081,25 @@ def _zero_boundary_2d() -> Boundary2D:
     return Boundary2D(zero, zero)
 
 
+def _cheyette_2f_grid(
+    model: CheyetteModel2F, config: PDEConfig2D, horizon: Float[Array, ""]
+) -> Grid2D:
+    r"""The factor grid: ``x_range`` std devs of each :math:`\sqrt{\bar y_{ii}(T)}`."""
+    y_mat = cheyette_y_gaussian_2f(model, horizon)
+    std_x = jnp.sqrt(y_mat[0, 0])
+    std_y = jnp.sqrt(y_mat[1, 1])
+    return Grid2D(
+        x=centred_state_grid(std_x, n=config.n_x, half_width=config.x_range),
+        y=centred_state_grid(std_y, n=config.n_y, half_width=config.x_range),
+    )
+
+
 def _solve_cheyette_2f(
     model: CheyetteModel2F,
     config: PDEConfig2D,
     horizon: Float[Array, ""],
     build: Callable[[Grid2D], tuple[Float[Array, "n_x n_y"], Optional[_Event2D]]],
+    grid: Grid2D | None = None,
 ) -> Float[Array, ""]:
     r"""Run the frozen-``y`` 2F ADI sweep and read off at :math:`(\tilde x_1, \tilde x_2) = 0`.
 
@@ -1042,17 +1114,16 @@ def _solve_cheyette_2f(
         config: 2-D grid configuration.
         horizon: Time to the last modelled date, in year fractions.
         build: Given the grid, returns ``(terminal, instrument_event)``.
+        grid: The factor grid to solve on (a passed-in
+            ``dynamic_config.grid``); ``None`` builds it from the model.
 
     Returns:
         The price at the curve reference date.
     """
-    y_mat = cheyette_y_gaussian_2f(model, horizon)
-    std_x = jnp.sqrt(y_mat[0, 0])
-    std_y = jnp.sqrt(y_mat[1, 1])
-    grid = Grid2D(
-        x=centred_state_grid(std_x, n=config.n_x, half_width=config.x_range),
-        y=centred_state_grid(std_y, n=config.n_y, half_width=config.x_range),
-    )
+    if grid is None:
+        grid = _cheyette_2f_grid(model, config, horizon)
+    else:
+        grid = check_state_grid(grid, two_d=True)
     if is_constant(model.volatility_1) and is_constant(model.volatility_ratio):
         operator = apply_linearity_bc_2d(
             cheyette_operator_2d(model, grid, ref_time=horizon), grid
@@ -1096,10 +1167,32 @@ def _solve_cheyette_2f(
 # ── Recipes (Tier 1, two factors) ─────────────────────────────────────
 
 
+@register_grid(FixedRateBond, CheyetteModel2F)
+@register_grid(CallableBond, CheyetteModel2F)
+@register_grid(PuttableBond, CheyetteModel2F)
+@register_grid(Swaption, CheyetteModel2F)
+@register_grid(Caplet, CheyetteModel2F)
+@register_grid(Cap, CheyetteModel2F)
+@register_grid(CMSSpreadSwap, CheyetteModel2F)
+@register_grid(BermudanSwaption, CheyetteModel2F)
+def _cheyette_2f_dynamic_config(*, instrument, model, config):
+    """The factor grid every two-factor Cheyette recipe builds here.
+
+    Every two-factor recipe takes a ``dynamic_config`` whose ``grid`` (a
+    :class:`~valax.pricing.pde.grids.Grid2D` in the centred factors)
+    replaces the grid it would build.
+    """
+    return PDEDynamicConfig(
+        grid=_cheyette_2f_grid(model, config, _horizon(instrument, model))
+    )
+
+
 @register(FixedRateBond, CheyetteModel2F)
-def _fixed_rate_bond_cheyette_2f(*, instrument, model, config) -> PDEResult:
+def _fixed_rate_bond_cheyette_2f(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Option-free fixed-rate bond under two-factor Cheyette (frozen-``y``)."""
-    horizon = _bond_horizon(instrument, model)
+    horizon = _horizon(instrument, model)
 
     def build(grid: Grid2D):
         coupons = _cheyette_coupon_values_by_level_2f(
@@ -1110,17 +1203,17 @@ def _fixed_rate_bond_cheyette_2f(*, instrument, model, config) -> PDEResult:
         )
         return terminal, lambda level, values: values + coupons[level]
 
-    return PDEResult(price=_solve_cheyette_2f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_2f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(Swaption, CheyetteModel2F)
-def _swaption_cheyette_2f(*, instrument, model, config) -> PDEResult:
+def _swaption_cheyette_2f(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """European swaption under two-factor Cheyette (frozen-``y``)."""
-    horizon = year_fraction(
-        model.initial_curve.reference_date,
-        instrument.expiry_date,
-        instrument.day_count,
-    )
+    horizon = _horizon(instrument, model)
 
     def build(grid: Grid2D):
         swap = _cheyette_swap_tail_values_2f(
@@ -1135,7 +1228,9 @@ def _swaption_cheyette_2f(*, instrument, model, config) -> PDEResult:
         )
         return positive_part(swap, config.smooth_payoff), None
 
-    return PDEResult(price=_solve_cheyette_2f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_2f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 def _cheyette_discount_factor_2f(model: CheyetteModel2F, grid: Grid2D):
@@ -1147,11 +1242,13 @@ def _cheyette_discount_factor_2f(model: CheyetteModel2F, grid: Grid2D):
 
 
 @register(Caplet, CheyetteModel2F)
-def _caplet_cheyette_2f(*, instrument, model, config) -> PDEResult:
+def _caplet_cheyette_2f(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Caplet / floorlet under two-factor Cheyette (frozen-``y``)."""
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    horizon = year_fraction(reference_date, instrument.fixing_date, day_count)
+    horizon = _horizon(instrument, model)
     end_time = year_fraction(reference_date, instrument.end_date, day_count)
     tau = year_fraction(instrument.start_date, instrument.end_date, day_count)
 
@@ -1163,17 +1260,19 @@ def _caplet_cheyette_2f(*, instrument, model, config) -> PDEResult:
         )
         return terminal, None
 
-    return PDEResult(price=_solve_cheyette_2f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_2f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(Cap, CheyetteModel2F)
-def _cap_cheyette_2f(*, instrument, model, config) -> PDEResult:
+def _cap_cheyette_2f(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Cap / floor under two-factor Cheyette (frozen-``y``), single sweep."""
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    horizon = year_fraction(
-        reference_date, instrument.fixing_dates[-1], day_count
-    )
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
 
     def build(grid: Grid2D):
@@ -1195,11 +1294,15 @@ def _cap_cheyette_2f(*, instrument, model, config) -> PDEResult:
         terminal = caplet_vals[config.n_time]
         return terminal, lambda level, values: values + caplet_vals[level]
 
-    return PDEResult(price=_solve_cheyette_2f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_2f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(CMSSpreadSwap, CheyetteModel2F)
-def _cms_spread_swap_cheyette_2f(*, instrument, model, config) -> PDEResult:
+def _cms_spread_swap_cheyette_2f(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """CMS-spread swap (steepener / flattener) under two-factor Cheyette.
 
     The skew-capable analogue of the G2++ CMS-spread swap. Each period's coupon
@@ -1211,10 +1314,7 @@ def _cms_spread_swap_cheyette_2f(*, instrument, model, config) -> PDEResult:
     """
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    pay_times = year_fraction(
-        reference_date, instrument.payment_dates, day_count
-    )
-    horizon = pay_times[-1]
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
 
     def build(grid: Grid2D):
@@ -1236,7 +1336,9 @@ def _cms_spread_swap_cheyette_2f(*, instrument, model, config) -> PDEResult:
         terminal = vals[config.n_time]
         return terminal, lambda level, values: values + vals[level]
 
-    return PDEResult(price=_solve_cheyette_2f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_2f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 def _callable_style_price_2f(
@@ -1247,9 +1349,13 @@ def _callable_style_price_2f(
     exercise_prices: Float[Array, " m"],
     *,
     is_call: bool,
+    grid: Grid2D | None = None,
 ) -> Float[Array, ""]:
-    """Shared frozen-``y`` 2-D ADI sweep for callable / puttable bonds (2F)."""
-    horizon = _bond_horizon(bond, model)
+    """Shared frozen-``y`` 2-D ADI sweep for callable / puttable bonds (2F).
+
+    ``grid``, if given, is the factor grid to solve on.
+    """
+    horizon = _horizon(bond, model)
     dt = horizon / config.n_time
     strike_at_level = exercise_obstacle_by_level(
         exercise_dates,
@@ -1272,11 +1378,13 @@ def _callable_style_price_2f(
             smooth=config.smooth_payoff,
         )
 
-    return _solve_cheyette_2f(model, config, horizon, build)
+    return _solve_cheyette_2f(model, config, horizon, build, grid)
 
 
 @register(CallableBond, CheyetteModel2F)
-def _callable_bond_cheyette_2f(*, instrument, model, config) -> PDEResult:
+def _callable_bond_cheyette_2f(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Callable fixed-rate bond under two-factor Cheyette (frozen-``y``).
 
     The skew-capable, decorrelation-sensitive analogue of the G2++ callable.
@@ -1288,12 +1396,15 @@ def _callable_bond_cheyette_2f(*, instrument, model, config) -> PDEResult:
         instrument.call_dates,
         instrument.call_prices,
         is_call=True,
+        grid=given_grid(dynamic_config),
     )
     return PDEResult(price=price)
 
 
 @register(PuttableBond, CheyetteModel2F)
-def _puttable_bond_cheyette_2f(*, instrument, model, config) -> PDEResult:
+def _puttable_bond_cheyette_2f(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Puttable fixed-rate bond under two-factor Cheyette (frozen-``y``)."""
     price = _callable_style_price_2f(
         instrument,
@@ -1302,12 +1413,15 @@ def _puttable_bond_cheyette_2f(*, instrument, model, config) -> PDEResult:
         instrument.put_dates,
         instrument.put_prices,
         is_call=False,
+        grid=given_grid(dynamic_config),
     )
     return PDEResult(price=price)
 
 
 @register(BermudanSwaption, CheyetteModel2F)
-def _bermudan_swaption_cheyette_2f(*, instrument, model, config) -> PDEResult:
+def _bermudan_swaption_cheyette_2f(
+    *, instrument, model, config, dynamic_config=None
+) -> PDEResult:
     """Bermudan swaption under two-factor Cheyette (frozen-``y``).
 
     The decorrelation-sensitive headline exotic — the skew-capable analogue of
@@ -1317,9 +1431,7 @@ def _bermudan_swaption_cheyette_2f(*, instrument, model, config) -> PDEResult:
     day_count = instrument.day_count
     n_exercise = instrument.exercise_dates.shape[0]
 
-    horizon = year_fraction(
-        reference_date, instrument.exercise_dates[-1], day_count
-    )
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
     levels = snap_to_levels(
         instrument.exercise_dates, reference_date, day_count, dt, config.n_time
@@ -1343,7 +1455,9 @@ def _bermudan_swaption_cheyette_2f(*, instrument, model, config) -> PDEResult:
             tails, levels, config.n_time, config.smooth_payoff
         )
 
-    return PDEResult(price=_solve_cheyette_2f(model, config, horizon, build))
+    return PDEResult(price=_solve_cheyette_2f(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -1594,7 +1708,9 @@ def _exact_y_grid(
     Returns:
         The tensor-product :class:`Grid2D`.
     """
-    ybar = cheyette_y_gaussian(model, horizon)
+    # The grid is a scaffold: its sizes are detached from the model
+    # parameters (the x axis inside ``centred_state_grid``, the y axis here).
+    ybar = lax.stop_gradient(cheyette_y_gaussian(model, horizon))
     std_x = jnp.sqrt(ybar)
     x = centred_state_grid(std_x, n=config.n_x, half_width=config.x_range)
     if is_constant(model.volatility):
@@ -1604,7 +1720,7 @@ def _exact_y_grid(
             jnp.concatenate([model.volatility_times, jnp.reshape(horizon, (1,))]),
             horizon,
         )
-        ypeak = jnp.max(cheyette_y_gaussian(model, nodes))
+        ypeak = lax.stop_gradient(jnp.max(cheyette_y_gaussian(model, nodes)))
         y = uniform_linear_grid(-0.25 * ypeak, config.y_max * ypeak, n=config.n_y)
     return Grid2D(x=x, y=y)
 
@@ -1614,6 +1730,7 @@ def _solve_cheyette_exact(
     config: PDEConfig2D,
     horizon: Float[Array, ""],
     build: Callable[[Grid2D], tuple[Float[Array, "n_x n_y"], Optional[_Event2D]]],
+    grid: Grid2D | None = None,
 ) -> Float[Array, ""]:
     r"""Run the exact-``y`` 1F backward sweep and read off at :math:`(x, y) = (0, 0)`.
 
@@ -1629,11 +1746,16 @@ def _solve_cheyette_exact(
         config: 2-D grid configuration.
         horizon: Horizon in year fractions.
         build: Given the grid, returns ``(terminal, instrument_event)``.
+        grid: The ``(x, y)`` grid to solve on (a passed-in
+            ``dynamic_config.grid``); ``None`` builds it from the model.
 
     Returns:
         The price at the curve reference date.
     """
-    grid = _exact_y_grid(model, config, horizon)
+    if grid is None:
+        grid = _exact_y_grid(model, config, horizon)
+    else:
+        grid = check_state_grid(grid, two_d=True)
     if is_constant(model.volatility):
         operator = cheyette_exact_operator_2d(model, grid)
     else:
@@ -1736,10 +1858,51 @@ def _cheyette_swap_tail_values_exact(
     )
 
 
+_EXACT_TYPES = (FixedRateBond, Swaption, Caplet)
+
+
+def _check_exact_type(instrument) -> None:
+    if not isinstance(instrument, _EXACT_TYPES):
+        raise ValueError(
+            f"cheyette_exact_price supports FixedRateBond, Swaption and Caplet, "
+            f"got {type(instrument).__name__}."
+        )
+
+
+def cheyette_exact_dynamic_config(
+    instrument: FixedRateBond | Swaption | Caplet,
+    model: CheyetteModel,
+    config: PDEConfig2D,
+) -> PDEDynamicConfig:
+    r"""The ``(x, y)`` grid :func:`cheyette_exact_price` builds at these inputs.
+
+    Pass it back as ``dynamic_config`` to hold the grid fixed while the model
+    moves (finite differences, bumped re-prices); at the inputs it was built
+    at, it reproduces the price exactly.
+
+    Args:
+        instrument: A ``FixedRateBond``, European ``Swaption`` or ``Caplet``.
+        model: One-factor Cheyette model.
+        config: 2-D grid configuration for the ``(x, y)`` mesh.
+
+    Returns:
+        A :class:`~valax.pricing.pde.config.PDEDynamicConfig` holding the
+        :class:`~valax.pricing.pde.grids.Grid2D`.
+
+    Raises:
+        ValueError: If ``instrument`` is not a supported type.
+    """
+    _check_exact_type(instrument)
+    return PDEDynamicConfig(
+        grid=_exact_y_grid(model, config, _horizon(instrument, model))
+    )
+
+
 def cheyette_exact_price(
     instrument: FixedRateBond | Swaption | Caplet,
     model: CheyetteModel,
     config: PDEConfig2D,
+    dynamic_config: PDEDynamicConfig | None = None,
 ) -> PDEResult:
     r"""Price a one-factor instrument with the exact-``y`` 2-D PDE.
 
@@ -1760,6 +1923,9 @@ def cheyette_exact_price(
         instrument: A ``FixedRateBond``, European ``Swaption`` or ``Caplet``.
         model: One-factor Cheyette model.
         config: 2-D grid configuration for the ``(x, y)`` mesh.
+        dynamic_config: The ``(x, y)`` grid to solve on
+            (:func:`cheyette_exact_dynamic_config`), or ``None`` to build it
+            from the model.
 
     Returns:
         A :class:`~valax.pricing.pde.dispatch.PDEResult`.
@@ -1767,8 +1933,10 @@ def cheyette_exact_price(
     Raises:
         ValueError: If ``instrument`` is not a supported type.
     """
+    _check_exact_type(instrument)
+    given = given_grid(dynamic_config)
     if isinstance(instrument, FixedRateBond):
-        horizon = _bond_horizon(instrument, model)
+        horizon = _horizon(instrument, model)
         reference_date = model.initial_curve.reference_date
         dt = horizon / config.n_time
         coupon = fixed_coupon_amounts(instrument)
@@ -1799,14 +1967,12 @@ def cheyette_exact_price(
             )
             return terminal, lambda level, values: values + coupons[level]
 
-        return PDEResult(price=_solve_cheyette_exact(model, config, horizon, build))
+        return PDEResult(
+            price=_solve_cheyette_exact(model, config, horizon, build, given)
+        )
 
     if isinstance(instrument, Swaption):
-        horizon = year_fraction(
-            model.initial_curve.reference_date,
-            instrument.expiry_date,
-            instrument.day_count,
-        )
+        horizon = _horizon(instrument, model)
 
         def build(grid: Grid2D):
             swap = _cheyette_swap_tail_values_exact(
@@ -1821,12 +1987,14 @@ def cheyette_exact_price(
             )
             return positive_part(swap, config.smooth_payoff), None
 
-        return PDEResult(price=_solve_cheyette_exact(model, config, horizon, build))
+        return PDEResult(
+            price=_solve_cheyette_exact(model, config, horizon, build, given)
+        )
 
     if isinstance(instrument, Caplet):
         reference_date = model.initial_curve.reference_date
         day_count = instrument.day_count
-        horizon = year_fraction(reference_date, instrument.fixing_date, day_count)
+        horizon = _horizon(instrument, model)
         end_time = year_fraction(reference_date, instrument.end_date, day_count)
         tau = year_fraction(instrument.start_date, instrument.end_date, day_count)
 
@@ -1844,9 +2012,6 @@ def cheyette_exact_price(
             )
             return terminal, None
 
-        return PDEResult(price=_solve_cheyette_exact(model, config, horizon, build))
-
-    raise ValueError(
-        f"cheyette_exact_price supports FixedRateBond, Swaption and Caplet, "
-        f"got {type(instrument).__name__}."
-    )
+        return PDEResult(
+            price=_solve_cheyette_exact(model, config, horizon, build, given)
+        )

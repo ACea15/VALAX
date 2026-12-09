@@ -47,7 +47,12 @@ from valax.pricing.lattice.hull_white_tree import (
     callable_bond_price,
     puttable_bond_price,
 )
-from valax.pricing.pde import PDEConfig, pde_price_dispatch, registered_recipes
+from valax.pricing.pde import (
+    PDEConfig,
+    pde_dynamic_config,
+    pde_price_dispatch,
+    registered_recipes,
+)
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────
@@ -492,12 +497,16 @@ class TestJitAndGreeks:
     def test_greeks_match_finite_differences(
         self, instruments, flat_curve, name
     ):
-        """Autodiff Greeks vs central differences.
+        """Autodiff Greeks vs central differences on the same grid.
 
         Per ``AGENTS.md`` finite differences are a *test* device only; the
         library itself always differentiates. Both ``a`` and ``sigma`` are
         checked because the PDE must stay differentiable through the operator
-        stack, the mesh width, and the exercise projection alike.
+        stack and the exercise projection alike. The mesh width is sized by
+        ``a`` and ``sigma`` but detached from autodiff, so the differences run
+        on the grid built at the base point (``dynamic_config``): a grid
+        rebuilt per bump adds its own move, 1.5e-4 relative on the swaption
+        here, which shrinks under refinement.
         """
         instrument = instruments[name]
 
@@ -509,10 +518,11 @@ class TestJitAndGreeks:
             )
 
         a0, s0 = jnp.array(0.10), jnp.array(0.01)
+        frozen = pde_dynamic_config(instrument, build(a0, s0), COARSE)
 
-        def price(mean_reversion, vol):
+        def price(mean_reversion, vol, dynamic_config=None):
             return pde_price_dispatch(
-                instrument, build(mean_reversion, vol), COARSE
+                instrument, build(mean_reversion, vol), COARSE, dynamic_config
             ).price
 
         d_vol = float(jax.grad(price, argnums=1)(a0, s0))
@@ -520,12 +530,14 @@ class TestJitAndGreeks:
 
         h = 1e-6
         fd_vol = float(
-            (price(a0, s0 + h) - price(a0, s0 - h)) / (2 * h)
+            (price(a0, s0 + h, frozen) - price(a0, s0 - h, frozen)) / (2 * h)
         )
-        fd_a = float((price(a0 + h, s0) - price(a0 - h, s0)) / (2 * h))
+        fd_a = float(
+            (price(a0 + h, s0, frozen) - price(a0 - h, s0, frozen)) / (2 * h)
+        )
 
-        assert d_vol == pytest.approx(fd_vol, rel=1e-4)
-        assert d_a == pytest.approx(fd_a, rel=1e-4)
+        assert d_vol == pytest.approx(fd_vol, rel=1e-6)
+        assert d_a == pytest.approx(fd_a, rel=1e-6)
 
     def test_callable_bond_vega_is_negative(self, callable_bond, flat_curve):
         """Sign check with economic content: the holder is short the call."""

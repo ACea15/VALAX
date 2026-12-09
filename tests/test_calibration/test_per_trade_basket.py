@@ -21,13 +21,14 @@ import pytest
 
 from valax.calibration import (
     CalibrationChain,
+    basket_dynamic_configs,
     calibrate_market,
     calibrate_model,
     coterminal_swaptions,
     positive,
     swaption_basket_node,
 )
-from valax.core.pricing import price
+from valax.core.pricing import build_dynamic_config, price
 from valax.greeks.quote_risk import (
     quote_risk_adjoint,
     quote_risk_autodiff,
@@ -121,13 +122,19 @@ def setup():
                 calibrated=calibrated, model=model)
 
 
-def _full_reval(s):
-    def pv(q, p):
-        cal = calibrate_market(s["chain"], q, p)
-        model = s["node"].calibrate(q, cal.market, p).value
-        return price(s["trade"], model, cal.market, method="pde", config=CFG).price
+def _frozen_grid(s, cfg):
+    """The Bermudan's PDE grid at the base point, held across the bumps.
 
-    return eqx.filter_jit(pv)
+    The quote risk is the derivative on the grid the base price is solved on
+    (the grid is detached from autodiff); a grid rebuilt from each
+    recalibrated model would add its own move to the difference.
+    """
+    return build_dynamic_config(s["trade"], s["model"].value, s["calibrated"].market,
+                                method="pde", config=cfg)
+
+
+def _full_reval(s):
+    return _full_reval_cfg(s, CFG)
 
 
 class TestBasket:
@@ -434,10 +441,13 @@ def g2_setup(setup):
 
 
 def _full_reval_cfg(s, cfg):
+    grid = _frozen_grid(s, cfg)
+
     def pv(q, p):
         cal = calibrate_market(s["chain"], q, p)
         model = s["node"].calibrate(q, cal.market, p).value
-        return price(s["trade"], model, cal.market, method="pde", config=cfg).price
+        return price(s["trade"], model, cal.market, method="pde", config=cfg,
+                     dynamic_config=grid).price
 
     return eqx.filter_jit(pv)
 
@@ -552,9 +562,13 @@ class TestG2PPPerTrade:
         # The Bermudan's PDE payoff and exercise are smoothed (C^1 in the
         # inputs), so ordinary steps work; larger steps also shrink the
         # recalibration's stopping noise (~1e-11 in price) divided by 2h.
-        # Observed agreement ≤ 5e-6 relative. ∂V/∂a is tiny (~1.6e-5: the
-        # fast factor's mean reversion is nearly offset by the re-fitted σ);
-        # its FD is resolved to ~7e-10 absolute and gets a floor of 1e-8.
+        # The Bermudan's grid is held at the base point (``_full_reval_cfg``).
+        # Observed agreement ≤ 5.3e-6 relative, except ∂V/∂b (small, 1.4e-3):
+        # 3.3e-5 at h = 1e-4, and worse at smaller steps (1.9e-4 at 3e-5,
+        # 1.5e-4 at 1e-5), so stopping noise, not truncation. ∂V/∂a is tiny
+        # (~1e-5: the fast factor's mean reversion is nearly offset by the
+        # re-fitted σ); its FD is resolved to ~5e-9 absolute and gets a floor
+        # of 1e-8.
         cases = [("q", "USD.OIS.5Y", 1e-5), ("q", "USD.SWPN.2Yx5Y.+0", 1e-5),
                  ("p", "G2.A", 1e-4, 1e-8), ("p", "G2.B", 1e-4),
                  ("p", g2_setup["target_keys"][1], 1e-5)]
@@ -674,6 +688,23 @@ def _single_curve_bermudan(world, strike=0.01):
     )
 
 
+def _ch_node(basket, keys, dynamic_configs=None):
+    return swaption_basket_node(
+        "ch_trade",
+        template=CheyetteModel(mean_reversion=jnp.asarray(0.03),
+                               volatility=jnp.asarray(0.008), skew=jnp.asarray(0.0)),
+        basket=basket,
+        cube_id=VOLS.cube_id,
+        transforms={"volatility": positive(), "skew": free()},
+        fixed_fields={"mean_reversion": CH_KAPPA},
+        target_keys=keys,
+        method="pde",
+        config=CH_CFG,
+        settings=CHEYETTE_SETTINGS,
+        dynamic_configs=dynamic_configs,
+    )
+
+
 @pytest.fixture(scope="module")
 def ch_setup():
     rates = RatesWorldSpec(pillar_years=(1, 2, 3, 5, 7, 10), projection_tenors=())
@@ -686,19 +717,7 @@ def ch_setup():
     basket = coterminal_swaptions(trade) + coterminal_swaptions(
         trade, strike=trade.strike + 0.01)[:1]
     keys = tuple(f"ch_trade.TARGET.{i}" for i in range(len(basket)))
-    node = swaption_basket_node(
-        "ch_trade",
-        template=CheyetteModel(mean_reversion=jnp.asarray(0.03),
-                               volatility=jnp.asarray(0.008), skew=jnp.asarray(0.0)),
-        basket=basket,
-        cube_id=VOLS.cube_id,
-        transforms={"volatility": positive(), "skew": free()},
-        fixed_fields={"mean_reversion": CH_KAPPA},
-        target_keys=keys,
-        method="pde",
-        config=CH_CFG,
-        settings=CHEYETTE_SETTINGS,
-    )
+    node = _ch_node(basket, keys)
     fixed = snap.fixed.with_values({CH_KAPPA: jnp.asarray(0.03)}).with_values(
         {k: jnp.asarray(0.0) for k in keys}
     )
@@ -763,8 +782,40 @@ class TestCheyettePerTrade:
 
     @pytest.mark.slow
     def test_matches_full_recalibration_fd(self, ch_setup, ch_risks):
+        """The basket is priced on the PDE too, so the recalibration holds
+        the basket's grids at the base fit as well as the Bermudan's
+        (``basket_dynamic_configs``); grids rebuilt per bump differed from
+        the adjoint by up to 1.2e-3 (∂V/∂κ)."""
         adj, _ = ch_risks
+        s = ch_setup
+        frozen = dict(s, node=_ch_node(s["basket"], s["target_keys"], basket_dynamic_configs(
+            s["basket"], s["model"].value, s["calibrated"].market, method="pde", config=CH_CFG)))
         cases = [("q", "USD.OIS.5Y", 1e-5), ("q", "USD.SWPN.2Yx5Y.+0", 1e-5),
-                 ("p", CH_KAPPA, 1e-4), ("p", ch_setup["target_keys"][1], 1e-5)]
-        # C^1 PDE price (smoothed payoff): observed agreement ≤ 5e-6.
-        _check_fd(ch_setup, adj, _full_reval_cfg(ch_setup, CH_CFG), cases, rtol=5e-5)
+                 ("p", CH_KAPPA, 1e-4), ("p", s["target_keys"][1], 1e-5)]
+        # C^1 PDE price (smoothed payoff): observed agreement ≤ 5.3e-6.
+        _check_fd(frozen, adj, _full_reval_cfg(frozen, CH_CFG), cases, rtol=5e-5)
+
+    def test_frozen_grids_reproduce_the_base_fit(self, ch_setup):
+        """At the base inputs, a fit on the base fit's grids is the base fit.
+
+        The base fit is stationary for both objectives (same grids there, and
+        the grid is detached from the gradient), but the two least-squares
+        solves pass through different iterates and stop inside the level's
+        tolerance: measured 1.6e-8 relative apart in σ and 1.1e-6 in the
+        less well identified skew β (≈ 4.43).
+        """
+        s = ch_setup
+        dcs = basket_dynamic_configs(s["basket"], s["model"].value, s["calibrated"].market,
+                                     method="pde", config=CH_CFG)
+        assert len(dcs) == len(s["basket"]) and all(dc.grid is not None for dc in dcs)
+        node = _ch_node(s["basket"], s["target_keys"], dcs)
+        refit = node.calibrate(s["quotes"], s["calibrated"].market, s["fixed"])
+        assert bool(refit.converged)
+        np.testing.assert_allclose(refit.value.volatility, s["model"].value.volatility,
+                                   rtol=1e-7)
+        np.testing.assert_allclose(refit.value.skew, s["model"].value.skew, rtol=1e-5)
+
+    def test_dynamic_configs_must_match_the_basket(self, ch_setup):
+        s = ch_setup
+        with pytest.raises(ValueError, match="dynamic configs"):
+            _ch_node(s["basket"], s["target_keys"], (None,))

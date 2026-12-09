@@ -56,6 +56,7 @@ import numpy as np
 import valax
 from valax.calibration import (
     CalibrationChain,
+    basket_dynamic_configs,
     calibrate_market,
     calibrate_model,
     coterminal_swaptions,
@@ -65,7 +66,7 @@ from valax.calibration import (
 from valax.calibration.cheyette import cheyette_provenance
 from valax.calibration.result import CalibrationError, check_engine
 from valax.core.binding import bind_curves
-from valax.core.pricing import price
+from valax.core.pricing import build_dynamic_config, price
 from valax.greeks import quote_risk_adjoint, quote_risk_autodiff, reconcile_quote_risk
 from valax.instruments.rates import BermudanSwaption
 from valax.market import (
@@ -362,12 +363,21 @@ np.testing.assert_allclose(cube_total, sum(profile), rtol=2e-2)
 assert cube_total > 0.0  # long a payer Bermudan: long vol
 
 
+# The Bermudan's grid at the base point, held fixed across the bumps: the
+# adjoint and autodiff differentiate the price on that grid (its placement is
+# detached from autodiff), so the finite difference must not move it either.
+# Rebuilt from each recalibrated model, the grid's own move shows up in the
+# difference (2.1e-3 relative on the target shift, measured on the fast grid).
+frozen_grid = build_dynamic_config(trade, model_result.value, calibrated.market,
+                                   method="pde", config=PDE_G2)
+
+
 @eqx.filter_jit
 def pv_fn(qq, pp):
     """Full recalibration: curves → cube → per-trade G2++ → Bermudan PDE."""
     market = calibrate_market(chain, qq, pp).market
     return price(trade, node.calibrate(qq, market, pp).value, market,
-                 method="pde", config=PDE_G2).price
+                 method="pde", config=PDE_G2, dynamic_config=frozen_grid).price
 
 
 vol_key = vols.swaption_keys[vol_spec.expiry_years.index(2)][vol_spec.tenor_years.index(5)][
@@ -376,7 +386,8 @@ vol_key = vols.swaption_keys[vol_spec.expiry_years.index(2)][vol_spec.tenor_year
 # (PDEConfig2D.smooth_payoff, the default), so the discrete price is C^1 in its
 # inputs and an ordinary step works: no grid kink to straddle, and at h = 1e-5
 # the recalibration's stopping noise is negligible against the slope.
-# Adjoint and autodiff are the exact derivative of the discrete map.
+# Adjoint and autodiff are the exact derivative of the discrete map on the
+# frozen grid.
 for kind, key, h in (("p", keys[1], 1e-5), ("q", vol_key, 1e-5), ("p", RATIO_KEY, 1e-5)):
     if kind == "p":
         up = pv_fn(quotes, fixed.with_values({key: fixed[key] + h}))
@@ -483,19 +494,27 @@ sc_cube = sc_cal.market.surfaces[vol_spec.cube_id]
 sc_trade = bermudan(sc_world, float(jnp.mean(sc_cube.forwards)), multi_curve=False)
 sc_basket = coterminal_swaptions(sc_trade)
 ch_keys = target_keys("ch", N_EX)
-ch_node = swaption_basket_node(
-    "ch",
-    template=CheyetteModel(mean_reversion=jnp.asarray(0.03), volatility=jnp.asarray(0.008),
-                           skew=jnp.asarray(-0.25)),
-    basket=sc_basket,
-    cube_id=vol_spec.cube_id,
-    transforms={"volatility": positive()},
-    fixed_fields={"mean_reversion": KAPPA_KEY, "skew": BETA_KEY},
-    target_keys=ch_keys,
-    mode="coterminal_bootstrap",
-    method="pde",
-    config=PDE_CH,
-)
+
+
+def ch_basket_node(dynamic_configs=None):
+    """The Cheyette bootstrap; ``dynamic_configs`` holds the basket's grids."""
+    return swaption_basket_node(
+        "ch",
+        template=CheyetteModel(mean_reversion=jnp.asarray(0.03),
+                               volatility=jnp.asarray(0.008), skew=jnp.asarray(-0.25)),
+        basket=sc_basket,
+        cube_id=vol_spec.cube_id,
+        transforms={"volatility": positive()},
+        fixed_fields={"mean_reversion": KAPPA_KEY, "skew": BETA_KEY},
+        target_keys=ch_keys,
+        mode="coterminal_bootstrap",
+        method="pde",
+        config=PDE_CH,
+        dynamic_configs=dynamic_configs,
+    )
+
+
+ch_node = ch_basket_node()
 ch_res = calibrate_model(ch_node, sc_quotes, sc_cal.market, sc_fixed_q, strict=True)
 ch = ch_res.value
 assert ch.initial_curve is None
@@ -532,9 +551,15 @@ else:
     print(f"  adjoint vs autodiff: max |Δ| = {ch_rec.max_abs_diff:.1e}  ok={ch_rec.ok}"
           f"  (stationarity {float(ch_adj.level_residuals['ch']):.0e})")
     assert ch_rec.ok, ch_rec
+    # The basket is priced on the PDE as well: recalibrate on the base fit's
+    # basket grids, and price on the base Bermudan grid, so the difference
+    # sees the inputs move and not the grids.
+    ch_frozen_node = ch_basket_node(basket_dynamic_configs(
+        sc_basket, ch, sc_cal.market, method="pde", config=PDE_CH))
+    ch_grid = build_dynamic_config(sc_trade, ch, sc_cal.market, method="pde", config=PDE_CH)
     ch_pv_fn = eqx.filter_jit(lambda pp: price(
-        sc_trade, ch_node.calibrate(sc_quotes, sc_cal.market, pp).value,
-        sc_cal.market, method="pde", config=PDE_CH,
+        sc_trade, ch_frozen_node.calibrate(sc_quotes, sc_cal.market, pp).value,
+        sc_cal.market, method="pde", config=PDE_CH, dynamic_config=ch_grid,
     ).price)
     k1, h = ch_keys[1], 1e-6
     fd = float((ch_pv_fn(sc_fixed_q.with_values({k1: h}))

@@ -116,8 +116,8 @@ def check_dynamic_config(recipe: Callable, dynamic_config: Any, what: str) -> No
     if dynamic_config is not None and not accepts_dynamic_config(recipe):
         raise ValueError(
             f"The PDE recipe for {what} builds its own grid and takes no "
-            f"dynamic_config (the short-rate recipes are not migrated yet; "
-            f"roadmap § 5.8). Pass dynamic_config=None."
+            f"dynamic_config (a recipe opts in by naming dynamic_config in "
+            f"its signature). Pass dynamic_config=None."
         )
 
 

@@ -674,10 +674,10 @@ def build_dynamic_config(
 
     Returns:
         A :class:`~valax.pricing.pde.config.PDEDynamicConfig` for a PDE
-        route with a grid builder, else ``None`` — analytic and lattice
-        routes, Monte Carlo (whose frozen state is ``key``) and the PDE
-        recipes that still build their own grid (short-rate) have nothing
-        to freeze here.
+        route with a grid builder (every registered PDE recipe: equity,
+        Heston, Hull-White, G2++, Cheyette), else ``None`` — analytic and
+        lattice routes and Monte Carlo (whose frozen state is ``key``)
+        have nothing to freeze here.
     """
     _ensure_backends()
     if method == "auto":

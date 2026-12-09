@@ -47,7 +47,7 @@ from valax.calibration import (
     positive,
     swaption_basket_node,
 )
-from valax.core.pricing import price
+from valax.core.pricing import build_dynamic_config, price
 from valax.greeks import quote_risk_adjoint, quote_risk_autodiff, reconcile_quote_risk
 from valax.instruments.rates import BermudanSwaption
 from valax.market import (
@@ -274,10 +274,15 @@ print(f"  total vega: cube quotes {cube_total * 1e4:+.4f} bp  vs  Σ basket prof
       f"{sum(profile) * 1e4:+.4f} bp per vol bp")
 np.testing.assert_allclose(cube_total, sum(profile), rtol=2e-2)
 
-# Check one entry of λ_m by full recalibration.
+# Check one entry of λ_m by full recalibration, on the base price's grid: the
+# grid's placement is detached from autodiff, so the adjoint is the
+# derivative on that grid, and a grid rebuilt from each re-fitted model would
+# add its own move to the difference.
+grid = build_dynamic_config(trade, model_result.value, calibrated.market,
+                            method="pde", config=PDE)
 pv_fn = eqx.filter_jit(lambda p: price(
     trade, node.calibrate(quotes, calibrated.market, p).value,
-    calibrated.market, method="pde", config=PDE,
+    calibrated.market, method="pde", config=PDE, dynamic_config=grid,
 ).price)
 k1, h = target_keys[1], 1e-6
 fd = float((pv_fn(fixed.with_values({k1: h})) - pv_fn(fixed.with_values({k1: -h}))) / (2 * h))

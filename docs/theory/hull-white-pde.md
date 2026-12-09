@@ -44,7 +44,9 @@ Three things fall out, all of which the numerics want:
   [below](#with-a-time-dependent-volatility)), so the mesh is built once;
 - the state starts exactly at the **origin**, so the price is always read off at
   $x = 0$ — a fixed point, unlike the equity solvers whose read-off slides with
-  spot and needs `stop_gradient` scaffolding to keep gamma well defined;
+  spot and needs `stop_gradient` scaffolding to keep gamma well defined (the
+  mesh's width, $\propto$ the state's standard deviation, is still detached,
+  [§6](#6-differentiability));
 - all dependence on the initial curve is compressed into the scalar
   $\alpha(t)$.
 
@@ -345,14 +347,26 @@ and so must be computed outside the trace — the PDE recipes have no concrete
 inputs at all: schedules are scattered with traced indices, so dates stay
 traceable.
 
-Autodiff sensitivities to both $a$ and $\sigma$ match central differences to
-$10^{-8}$–$10^{-11}$ across callable bonds, European swaptions and Bermudan
-swaptions — including through the exercise projection. That holds for every
-step size, not only inside one smooth piece, because the projection is cell
-averaged
+The mesh's half-width is a number of standard deviations of $x$ at the
+horizon, a function of $a$ and $\sigma$, so it would stretch as they move and
+slide nodes across the exercise boundary; it is **detached** from autodiff
+(`centred_state_grid`), and $a$ and $\sigma$ stay live in the operator, the
+terminal values and the events. Before the detachment, volga of a 2Y×5Y
+payer struck 1.4 points in the money oscillated under refinement (139.24 /
+140.76 / 139.38 at 150 / 300 / 600 nodes, exact 138.89); after, 138.93 /
+138.93 / 138.92. The grid can be held fixed for bumps with
+`dynamic_config` (built by `build_dynamic_config`).
+
+On that fixed grid, autodiff sensitivities to both $a$ and $\sigma$ match
+central differences to $10^{-6}$–$10^{-10}$ across callable bonds, European
+swaptions and Bermudan swaptions — including through the exercise
+projection. That holds for every step size, not only inside one smooth piece,
+because the projection is cell averaged
 ([§4](#kinks-cell-averaged-payoff-and-exercise)). With
 `smooth_payoff=False`, a step that straddles a node crossing returns the mean
-slope of two pieces instead.
+slope of two pieces instead. A difference that rebuilds the grid at each
+bump adds the grid's own move (1.5e-4 relative on a swaption vega at
+201 × 200), which shrinks under refinement.
 
 ---
 

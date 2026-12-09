@@ -445,11 +445,11 @@
   },
   "cheyette.grad.pde_frozen_payer.mean_reversion": {
    "hex": [
-    "-0x1.c7361236fa40ap-5"
+    "-0x1.c71018136a157p-5"
    ],
    "shape": [],
    "values": [
-    "-0.05556777532166997"
+    "-0.05554966642677311"
    ]
   },
   "cheyette.grad.pde_frozen_payer.skew": {
@@ -463,11 +463,11 @@
   },
   "cheyette.grad.pde_frozen_payer.volatility": {
    "hex": [
-    "0x1.adbb94e692716p+0"
+    "0x1.ad40d04b48dfcp+0"
    ],
    "shape": [],
    "values": [
-    "1.6786435187263513"
+    "1.67677022779469"
    ]
   },
   "cheyette.price.mc.payer": {
@@ -551,20 +551,20 @@
   },
   "cheyette2f.grad.pde_frozen_payer.mean_reversion_1": {
    "hex": [
-    "0x1.3905ceaaab906p-9"
+    "0x1.38c1fdcf13338p-9"
    ],
    "shape": [],
    "values": [
-    "0.0023881735590612933"
+    "0.002386152489214057"
    ]
   },
   "cheyette2f.grad.pde_frozen_payer.mean_reversion_2": {
    "hex": [
-    "-0x1.3c238fdd6ce57p-6"
+    "-0x1.3c9dc1ad4ac22p-6"
    ],
    "shape": [],
    "values": [
-    "-0.01929558800993755"
+    "-0.01932472146760856"
    ]
   },
   "cheyette2f.grad.pde_frozen_payer.skew_1": {
@@ -587,20 +587,20 @@
   },
   "cheyette2f.grad.pde_frozen_payer.volatility_1": {
    "hex": [
-    "-0x1.8a10200948a2cp-4"
+    "-0x1.88dba18e97260p-4"
    ],
    "shape": [],
    "values": [
-    "-0.09620678438344815"
+    "-0.09591258152199478"
    ]
   },
   "cheyette2f.grad.pde_frozen_payer.volatility_2": {
    "hex": [
-    "0x1.7d2d23a35f25ap-1"
+    "0x1.7f2c758fe0f34p-1"
    ],
    "shape": [],
    "values": [
-    "0.7444850098541551"
+    "0.7483860719807809"
    ]
   },
   "cheyette2f.price.mc.fixed_bond": {
@@ -849,20 +849,20 @@
   },
   "hw.grad.pde_bermudan.mean_reversion": {
    "hex": [
-    "-0x1.f7060638ace7bp-5"
+    "-0x1.f6d4b11026201p-5"
    ],
    "shape": [],
    "values": [
-    "-0.061404239798688"
+    "-0.06138071615822938"
    ]
   },
   "hw.grad.pde_bermudan.volatility": {
    "hex": [
-    "0x1.2c0e2547ff1d3p+1"
+    "0x1.2bec85bb8da82p+1"
    ],
    "shape": [],
    "values": [
-    "2.3441816903634645"
+    "2.343155590609343"
    ]
   },
   "hw.grad.tree_callable.mean_reversion": {

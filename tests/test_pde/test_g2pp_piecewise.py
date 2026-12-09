@@ -26,7 +26,12 @@ from valax.instruments.rates import BermudanSwaption, Swaption
 from valax.models.g2pp import G2PPModel
 from valax.pricing.analytic.g2pp_swaptions import g2pp_swaption_price
 from valax.pricing.analytic.swaptions import _annuity
-from valax.pricing.pde import PDEConfig2D, Scheme, pde_price_dispatch
+from valax.pricing.pde import (
+    PDEConfig2D,
+    Scheme,
+    pde_dynamic_config,
+    pde_price_dispatch,
+)
 
 _ACT365 = "act_365"
 REF = int(ymd_to_ordinal(2026, 1, 1))
@@ -186,13 +191,20 @@ class TestDifferentiationAndJIT:
         assert float(f(model)) == pytest.approx(_pde(s, model, COARSE), rel=1e-12)
 
     def test_bucket_vega_matches_fd(self):
-        """Autodiff through the per-step operators vs FD of the same grid."""
+        """Autodiff through the per-step operators vs FD on the same grid.
+
+        The grid is sized by the vols but detached from autodiff, so the FD
+        holds it at the base point (``dynamic_config``); rebuilt per bump it
+        adds its own move (3.3e-3 relative on a bucket here).
+        """
         s = _swaption(3, 5)
         model = _model()
+        grid = pde_dynamic_config(s, model, COARSE)
 
-        def f(vols):
+        def f(vols, dynamic_config=None):
             return pde_price_dispatch(
-                s, eqx.tree_at(lambda m: m.volatility_x, model, vols), COARSE
+                s, eqx.tree_at(lambda m: m.volatility_x, model, vols), COARSE,
+                dynamic_config,
             ).price
 
         v0 = model.volatility_x
@@ -200,5 +212,5 @@ class TestDifferentiationAndJIT:
         h = 1e-6
         for i in range(v0.shape[0]):
             e = jnp.zeros(v0.shape[0]).at[i].set(h)
-            fd = (float(f(v0 + e)) - float(f(v0 - e))) / (2 * h)
-            assert grad[i] == pytest.approx(fd, rel=1e-4)
+            fd = (float(f(v0 + e, grid)) - float(f(v0 - e, grid))) / (2 * h)
+            assert grad[i] == pytest.approx(fd, rel=1e-6)

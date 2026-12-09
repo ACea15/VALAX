@@ -515,53 +515,9 @@ A change in any verdict fails that test until the file is regenerated
 moves with the code.
 
 ```python exec="on" html="on" source="tabbed-right" title="engine_derivatives_map.py"
-import csv
+from _figures.derivative_map import derivative_map
 
-from plotly.subplots import make_subplots
-from _figures import REPO_ROOT, render
-
-with open(REPO_ROOT / "tests/golden/engine_derivatives.csv", newline="") as fh:
-    rows = list(csv.DictReader(fh))
-engines = list(dict.fromkeys(r["engine"] for r in rows))
-greeks = list(dict.fromkeys(r["greek"] for r in rows))
-spots = list(dict.fromkeys(r["spot"] for r in rows))
-assert len(rows) == len(engines) * len(greeks) * len(spots)
-cell = {(r["engine"], r["greek"], r["spot"]): r for r in rows}
-
-# Discrete colour per outcome: green right, amber converging, coral wrong, violet raises.
-AUTODIFF = {"ok": (0, "ok"), "discretisation": (1, "disc."), "non-smooth": (2, "non-smooth"),
-            "bug": (2, "bug"), "raises": (3, "raises"), "consistent": (1, "—")}
-BUMP = {"True": (0, "ok"), "False": (2, "wrong"), "": (2, "no plateau")}
-SCALE = [(0.0, "#2e7d4f"), (0.25, "#2e7d4f"), (0.25, "#ffb300"), (0.5, "#ffb300"),
-         (0.5, "#ff7a6b"), (0.75, "#ff7a6b"), (0.75, "#9575cd"), (1.0, "#9575cd")]
-
-
-def fmt(value):
-    return f"{float(value):.6g}" if value else "—"
-
-
-x = [[g for g in greeks for _ in spots], [f"S={float(s):g}" for _ in greeks for s in spots]]
-fig = make_subplots(rows=2, cols=1, vertical_spacing=0.2,
-                    subplot_titles=["autodiff", "converged finite difference"])
-for row, (field, legend) in enumerate((("verdict", AUTODIFF), ("bump_ok", BUMP)), start=1):
-    z, text, hover = [], [], []
-    for e in engines:
-        cells = [cell[e, g, s] for g in greeks for s in spots]
-        z.append([legend[c[field]][0] for c in cells])
-        text.append([legend[c[field]][1] for c in cells])
-        hover.append([
-            f"{e} · {c['greek']} · spot {float(c['spot']):g}<br>"
-            f"autodiff {fmt(c['autodiff'])} · bump {fmt(c['plateau'])} · "
-            f"exact {fmt(c['reference'])}<br>{c['reason']}"
-            + (f"<br>owner: {c['owner']}" if c["owner"] else "")
-            for c in cells])
-    fig.add_heatmap(z=z, x=x, y=engines, text=text, texttemplate="%{text}",
-                    customdata=hover, hovertemplate="%{customdata}<extra></extra>",
-                    colorscale=SCALE, zmin=-0.5, zmax=3.5, showscale=False,
-                    xgap=2, ygap=2, row=row, col=1)
-    fig.update_yaxes(autorange="reversed", row=row, col=1)
-fig.update_layout(margin=dict(t=40, b=40))
-print(render(fig, height=620))
+print(derivative_map("tests/golden/engine_derivatives.csv", "spot", lambda s: f"S={s:g}"))
 ```
 
 The map reads as § 6.4 does, with things a single bump could not show. On
@@ -574,3 +530,34 @@ a node on the strike: autodiff returns one one-sided slope and the central
 bump averages the two, which the study reports as a kink at the point rather
 than a bug. Monte Carlo theta raises by autodiff (the paths integrate up to
 the expiry being differentiated) while its converged bump is right.
+
+**The same map for model Greeks under a short-rate model.** A 2Y×5Y payer
+swaption under Hull-White (a = 5%, σ = 1%, flat 3.5% curve), with the Greeks
+taken in the model parameters — vega $\partial V/\partial\sigma$, volga, $\partial V/\partial a$
+and the cross $\partial^2 V/\partial\sigma\,\partial a$ — at the money and a
+point either side, against autodiff of the Jamshidian closed form. Engines:
+the PDE (200×100 → 400×200, per-price and frozen grid) and the trinomial tree
+(100 → 200 steps), both with smoothed payoffs. Volga crosses zero at the
+money (−0.18 there, ±97 a point away), so each Greek's absolute tolerance is
+a tenth of the engine's relative one times the Greek's size across the
+strikes. The figure reads `tests/golden/short_rate_derivatives.csv`, pinned by
+`tests/test_greeks/test_short_rate_derivatives.py`.
+
+```python exec="on" html="on" source="tabbed-right" title="short_rate_derivatives_map.py"
+from _figures.derivative_map import derivative_map
+
+print(derivative_map("tests/golden/short_rate_derivatives.csv", "strike",
+                     lambda k: "ATM" if k == 0 else f"ATM{100 * k:+g}%", height=520))
+```
+
+The PDE's state grid is sized by σ and a, but its width is detached from
+autodiff, so autodiff is right in every cell on either grid; held fixed
+(`build_dynamic_config`) the converged bump is the autodiff value to 1e-5,
+and rebuilt per price it adds the grid's own move (out-of-the-money volga
+98.31 against autodiff 97.78, inside 1%). Before the detachment, autodiff
+volga oscillated under refinement: 139.24 / 140.76 / 139.38 at 150 / 300 /
+600 nodes against an exact 138.89, on a 2Y×5Y payer struck 1.4 points in the
+money (138.93 / 138.93 / 138.92 detached). The tree's levels are spaced
+$\sigma\sqrt{3\Delta t}$ and move with σ: first-order Greeks are right, but
+volga in the money is 3.7% low and does not converge (owner:
+[§ 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)).

@@ -74,8 +74,9 @@ Neither factor axis has a closed-form far-field value once the instrument
 carries optionality, so both impose zero curvature via
 :func:`~valax.pricing.pde.boundary.apply_linearity_bc_2d` (the 2-D analogue of
 the Hull-White edge treatment). The domain is sized from the factors' terminal
-covariance (:func:`~valax.models.g2pp.g2pp_factor_covariance`); the factors are
-zero-mean so the grid is centred at the origin.
+covariance (:func:`~valax.models.g2pp.g2pp_factor_covariance`), detached from
+autodiff; the factors are zero-mean so the grid is centred at the origin. A
+fixed grid can be passed in as ``dynamic_config.grid``.
 
 Multi-curve
 -----------
@@ -139,9 +140,14 @@ from valax.models.g2pp import (
 from valax.models.short_rate import is_constant
 from valax.pricing.pde.boundary import Boundary2D, apply_linearity_bc_2d
 from valax.pricing.pde.coefficients import g2pp_operator_2d, g2pp_operator_rows
-from valax.pricing.pde.config import PDEConfig2D
-from valax.pricing.pde.dispatch import PDEResult, register
-from valax.pricing.pde.grids import Grid2D, centred_state_grid, read_off_2d
+from valax.pricing.pde.config import PDEConfig2D, PDEDynamicConfig, given_grid
+from valax.pricing.pde.dispatch import PDEResult, register, register_grid
+from valax.pricing.pde.grids import (
+    Grid2D,
+    centred_state_grid,
+    check_state_grid,
+    read_off_2d,
+)
 from valax.pricing.multicurve import (
     model_swap_leg_basis,
     model_tenor_basis,
@@ -157,6 +163,7 @@ from valax.pricing.pde.rates_payoffs import (
     coupon_values_by_level,
     exercisable_terminal_and_event,
     exercise_obstacle_by_level,
+    short_rate_horizon,
     snap_to_levels,
     swap_tail_values,
 )
@@ -416,11 +423,25 @@ def _zero_boundary_2d() -> Boundary2D:
     return Boundary2D(zero, zero)
 
 
+def _g2pp_grid(
+    model: G2PPModel, config: PDEConfig2D, horizon: Float[Array, ""]
+) -> Grid2D:
+    """The factor grid: ``x_range`` std devs of each factor at the horizon."""
+    cov = g2pp_factor_covariance(model, horizon)
+    std_x = jnp.sqrt(cov[0, 0])
+    std_y = jnp.sqrt(cov[1, 1])
+    return Grid2D(
+        x=centred_state_grid(std_x, n=config.n_x, half_width=config.x_range),
+        y=centred_state_grid(std_y, n=config.n_y, half_width=config.x_range),
+    )
+
+
 def _solve_g2pp(
     model: G2PPModel,
     config: PDEConfig2D,
     horizon: Float[Array, ""],
     build: Callable[[Grid2D], tuple[Float[Array, "n_x n_y"], Optional[_Event]]],
+    grid: Grid2D | None = None,
 ) -> Float[Array, ""]:
     """Run the G2++ backward ADI sweep and read the price off at ``(0, 0)``.
 
@@ -443,17 +464,16 @@ def _solve_g2pp(
         horizon: Time to the last modelled date, in year fractions.
         build: Given the grid, returns ``(terminal, instrument_event)``; the
             event is ``None`` for a European claim.
+        grid: The factor grid to solve on (a passed-in
+            ``dynamic_config.grid``); ``None`` builds it from the model.
 
     Returns:
         The price at the curve reference date.
     """
-    cov = g2pp_factor_covariance(model, horizon)
-    std_x = jnp.sqrt(cov[0, 0])
-    std_y = jnp.sqrt(cov[1, 1])
-    grid = Grid2D(
-        x=centred_state_grid(std_x, n=config.n_x, half_width=config.x_range),
-        y=centred_state_grid(std_y, n=config.n_y, half_width=config.x_range),
-    )
+    if grid is None:
+        grid = _g2pp_grid(model, config, horizon)
+    else:
+        grid = check_state_grid(grid, two_d=True)
     if is_constant(model.volatility_x) and is_constant(model.volatility_ratio):
         operator = apply_linearity_bc_2d(g2pp_operator_2d(model, grid), grid)
     else:
@@ -498,13 +518,9 @@ def _solve_g2pp(
 # ─────────────────────────────────────────────────────────────────────
 
 
-def _bond_horizon(bond: FixedRateBond, model: G2PPModel) -> Float[Array, ""]:
-    """Year fraction from the curve reference date to the bond's maturity."""
-    return year_fraction(
-        model.initial_curve.reference_date,
-        bond.payment_dates[-1],
-        bond.day_count,
-    )
+def _horizon(instrument, model: G2PPModel) -> Float[Array, ""]:
+    """The instrument's sweep horizon from the model curve's reference date."""
+    return short_rate_horizon(instrument, model.initial_curve.reference_date)
 
 
 def _coupon_values_by_level(
@@ -552,9 +568,25 @@ def _coupon_values_by_level(
     )
 
 
+@register_grid(FixedRateBond, G2PPModel)
+@register_grid(CallableBond, G2PPModel)
+@register_grid(PuttableBond, G2PPModel)
+@register_grid(Swaption, G2PPModel)
+@register_grid(Caplet, G2PPModel)
+@register_grid(Cap, G2PPModel)
+@register_grid(CMSSpreadSwap, G2PPModel)
+@register_grid(BermudanSwaption, G2PPModel)
+def _g2pp_dynamic_config(*, instrument, model, config, discount_curve=None):
+    """The factor grid every G2++ recipe builds at these inputs."""
+    model = with_discount_curve(model, discount_curve)
+    return PDEDynamicConfig(
+        grid=_g2pp_grid(model, config, _horizon(instrument, model))
+    )
+
+
 @register(FixedRateBond, G2PPModel)
 def _fixed_rate_bond_g2pp(
-    *, instrument, model, config, discount_curve=None
+    *, instrument, model, config, discount_curve=None, dynamic_config=None
 ) -> PDEResult:
     """Option-free fixed-rate bond under G2++ — the scheme's calibration.
 
@@ -564,12 +596,16 @@ def _fixed_rate_bond_g2pp(
     numerics (mesh, ADI time-stepping, or the exact-fit :math:`\\varphi`
     treatment), with no model risk mixed in.
 
+    Every G2++ recipe takes a ``dynamic_config`` whose ``grid`` (a
+    :class:`~valax.pricing.pde.grids.Grid2D` in the centred factors
+    ``(x, y)``) replaces the grid it would build.
+
     Optional market args:
         discount_curve: Curve to discount on; re-fits the model to it.
             Defaults to the model's own ``initial_curve``.
     """
     model = with_discount_curve(model, discount_curve)
-    horizon = _bond_horizon(instrument, model)
+    horizon = _horizon(instrument, model)
 
     def build(grid: Grid2D):
         coupons = _coupon_values_by_level(
@@ -580,12 +616,15 @@ def _fixed_rate_bond_g2pp(
         )
         return terminal, lambda level, values: values + coupons[level]
 
-    return PDEResult(price=_solve_g2pp(model, config, horizon, build))
+    return PDEResult(price=_solve_g2pp(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(Swaption, G2PPModel)
 def _swaption_g2pp(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """European swaption under G2++ via a 2-D finite-difference sweep.
 
@@ -607,11 +646,7 @@ def _swaption_g2pp(
         instrument.expiry_date,
         instrument.fixed_dates,
     )
-    horizon = year_fraction(
-        model.initial_curve.reference_date,
-        instrument.expiry_date,
-        instrument.day_count,
-    )
+    horizon = _horizon(instrument, model)
 
     def build(grid: Grid2D):
         swap = _swap_tail_values(
@@ -627,7 +662,9 @@ def _swaption_g2pp(
         )
         return positive_part(swap, config.smooth_payoff), None
 
-    return PDEResult(price=_solve_g2pp(model, config, horizon, build))
+    return PDEResult(price=_solve_g2pp(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 def _g2pp_discount_factor(model: G2PPModel, grid: Grid2D):
@@ -640,7 +677,8 @@ def _g2pp_discount_factor(model: G2PPModel, grid: Grid2D):
 
 @register(Caplet, G2PPModel)
 def _caplet_g2pp(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """Caplet / floorlet under G2++ via a 2-D finite-difference sweep.
 
@@ -657,7 +695,7 @@ def _caplet_g2pp(
     model = with_discount_curve(model, discount_curve)
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    horizon = year_fraction(reference_date, instrument.fixing_date, day_count)
+    horizon = _horizon(instrument, model)
     end_time = year_fraction(reference_date, instrument.end_date, day_count)
     tau = year_fraction(instrument.start_date, instrument.end_date, day_count)
     basis = model_tenor_basis(
@@ -680,12 +718,15 @@ def _caplet_g2pp(
         )
         return terminal, None
 
-    return PDEResult(price=_solve_g2pp(model, config, horizon, build))
+    return PDEResult(price=_solve_g2pp(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(Cap, G2PPModel)
 def _cap_g2pp(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """Cap / floor under G2++ via a single 2-D finite-difference sweep.
 
@@ -701,9 +742,7 @@ def _cap_g2pp(
     model = with_discount_curve(model, discount_curve)
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    horizon = year_fraction(
-        reference_date, instrument.fixing_dates[-1], day_count
-    )
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
     basis = model_tenor_basis(
         model,
@@ -732,12 +771,15 @@ def _cap_g2pp(
         terminal = caplet_vals[config.n_time]
         return terminal, lambda level, values: values + caplet_vals[level]
 
-    return PDEResult(price=_solve_g2pp(model, config, horizon, build))
+    return PDEResult(price=_solve_g2pp(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 @register(CMSSpreadSwap, G2PPModel)
 def _cms_spread_swap_g2pp(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """CMS-spread swap (steepener / flattener) under G2++, single 2-D sweep.
 
@@ -760,10 +802,7 @@ def _cms_spread_swap_g2pp(
     )
     reference_date = model.initial_curve.reference_date
     day_count = instrument.day_count
-    pay_times = year_fraction(
-        reference_date, instrument.payment_dates, day_count
-    )
-    horizon = pay_times[-1]
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
 
     def build(grid: Grid2D):
@@ -785,7 +824,9 @@ def _cms_spread_swap_g2pp(
         terminal = vals[config.n_time]
         return terminal, lambda level, values: values + vals[level]
 
-    return PDEResult(price=_solve_g2pp(model, config, horizon, build))
+    return PDEResult(price=_solve_g2pp(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))
 
 
 def _callable_style_price_g2pp(
@@ -796,6 +837,7 @@ def _callable_style_price_g2pp(
     exercise_prices: Float[Array, " m"],
     *,
     is_call: bool,
+    grid: Grid2D | None = None,
 ) -> Float[Array, ""]:
     """Shared 2-D ADI sweep for callable / puttable fixed-rate bonds (G2++).
 
@@ -803,9 +845,10 @@ def _callable_style_price_g2pp(
     issuer caps at the call price, the holder floors at the put price — decided
     on the *ex-coupon* continuation value exactly as in the Hull-White recipe.
     The ADI sweep supplies the fully-``\\varphi``-discounted continuation value
-    to the projection through the ``event_fn`` seam.
+    to the projection through the ``event_fn`` seam. ``grid``, if given, is
+    the factor grid to solve on.
     """
-    horizon = _bond_horizon(bond, model)
+    horizon = _horizon(bond, model)
     dt = horizon / config.n_time
     strike_at_level = exercise_obstacle_by_level(
         exercise_dates,
@@ -826,12 +869,12 @@ def _callable_style_price_g2pp(
             smooth=config.smooth_payoff,
         )
 
-    return _solve_g2pp(model, config, horizon, build)
+    return _solve_g2pp(model, config, horizon, build, grid)
 
 
 @register(CallableBond, G2PPModel)
 def _callable_bond_g2pp(
-    *, instrument, model, config, discount_curve=None
+    *, instrument, model, config, discount_curve=None, dynamic_config=None
 ) -> PDEResult:
     """Callable fixed-rate bond under G2++ via a 2-D finite-difference sweep.
 
@@ -850,13 +893,14 @@ def _callable_bond_g2pp(
         instrument.call_dates,
         instrument.call_prices,
         is_call=True,
+        grid=given_grid(dynamic_config),
     )
     return PDEResult(price=price)
 
 
 @register(PuttableBond, G2PPModel)
 def _puttable_bond_g2pp(
-    *, instrument, model, config, discount_curve=None
+    *, instrument, model, config, discount_curve=None, dynamic_config=None
 ) -> PDEResult:
     """Puttable fixed-rate bond under G2++ via a 2-D finite-difference sweep.
 
@@ -870,13 +914,15 @@ def _puttable_bond_g2pp(
         instrument.put_dates,
         instrument.put_prices,
         is_call=False,
+        grid=given_grid(dynamic_config),
     )
     return PDEResult(price=price)
 
 
 @register(BermudanSwaption, G2PPModel)
 def _bermudan_swaption_g2pp(
-    *, instrument, model, config, discount_curve=None, forward_curve=None
+    *, instrument, model, config, discount_curve=None, forward_curve=None,
+    dynamic_config=None,
 ) -> PDEResult:
     """Bermudan swaption under G2++ via a 2-D finite-difference sweep.
 
@@ -905,9 +951,7 @@ def _bermudan_swaption_g2pp(
     day_count = instrument.day_count
     n_exercise = instrument.exercise_dates.shape[0]
 
-    horizon = year_fraction(
-        reference_date, instrument.exercise_dates[-1], day_count
-    )
+    horizon = _horizon(instrument, model)
     dt = horizon / config.n_time
     levels = snap_to_levels(
         instrument.exercise_dates, reference_date, day_count, dt, config.n_time
@@ -948,4 +992,6 @@ def _bermudan_swaption_g2pp(
             tails, levels, config.n_time, config.smooth_payoff
         )
 
-    return PDEResult(price=_solve_g2pp(model, config, horizon, build))
+    return PDEResult(price=_solve_g2pp(
+        model, config, horizon, build, given_grid(dynamic_config)
+    ))

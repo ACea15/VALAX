@@ -61,6 +61,14 @@ from jaxtyping import Float, Int
 
 from valax.dates.accrual import bond_accrued_interest_at_dates
 from valax.dates.daycounts import year_fraction
+from valax.instruments.bonds import CallableBond, FixedRateBond, PuttableBond
+from valax.instruments.rates import (
+    BermudanSwaption,
+    Cap,
+    Caplet,
+    CMSSpreadSwap,
+    Swaption,
+)
 from valax.pricing.multicurve import apply_swap_basis
 from valax.pricing.pde.payoff_smoothing import (
     positive_part,
@@ -110,6 +118,59 @@ def snap_to_levels(
     """
     times = year_fraction(reference_date, dates, day_count)
     return jnp.clip(jnp.round(times / dt).astype(jnp.int32), 0, n_time)
+
+
+def _bond_maturity(bond, reference_date):
+    return year_fraction(reference_date, bond.payment_dates[-1], bond.day_count)
+
+
+# The last date each instrument's backward sweep models. One table, read by
+# both the recipes and their grid builders (the grid is sized at this
+# horizon), so the two cannot disagree about it.
+_HORIZON = {
+    FixedRateBond: _bond_maturity,
+    CallableBond: _bond_maturity,
+    PuttableBond: _bond_maturity,
+    Swaption: lambda i, ref: year_fraction(ref, i.expiry_date, i.day_count),
+    Caplet: lambda i, ref: year_fraction(ref, i.fixing_date, i.day_count),
+    Cap: lambda i, ref: year_fraction(ref, i.fixing_dates[-1], i.day_count),
+    BermudanSwaption: lambda i, ref: year_fraction(
+        ref, i.exercise_dates[-1], i.day_count
+    ),
+    CMSSpreadSwap: lambda i, ref: year_fraction(
+        ref, i.payment_dates, i.day_count
+    )[-1],
+}
+
+
+def short_rate_horizon(
+    instrument, reference_date: Int[Array, ""]
+) -> Float[Array, ""]:
+    """Time from the reference date to the last date a short-rate sweep models.
+
+    Bonds run to their final payment, a European swaption to its expiry, a
+    caplet to its fixing, a cap to its last fixing, a Bermudan swaption to
+    its last exercise date and a CMS-spread swap to its last payment. The
+    Hull-White, G2++ and Cheyette recipes all use it, and so do their grid
+    builders, since the state grid is sized at the horizon.
+
+    Args:
+        instrument: A short-rate PDE instrument.
+        reference_date: The model curve's reference date, as an ordinal.
+
+    Returns:
+        The horizon in year fractions.
+
+    Raises:
+        TypeError: If no short-rate recipe prices this instrument type.
+    """
+    for cls in type(instrument).__mro__:
+        rule = _HORIZON.get(cls)
+        if rule is not None:
+            return rule(instrument, reference_date)
+    raise TypeError(
+        f"No short-rate PDE horizon for {type(instrument).__name__}."
+    )
 
 
 def swap_accruals(

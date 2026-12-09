@@ -140,10 +140,14 @@ autodiff never sees the grid move, because the grid builders detach the inputs
 that place it. Pass a `dynamic_config` yourself to hold one grid across a
 ladder or scenario set, or to price on a **tailored grid** (a node on the
 strike, nodes clustered near a barrier) — see the
-[PDE guide](pde.md#4-greeks-via-autodiff). Routes with nothing dynamic to
-freeze (analytic, lattice, the short-rate PDEs) refuse a `dynamic_config`
-rather than ignore it, and `build_dynamic_config` returns `None` for them;
-Monte Carlo's frozen state is its `key`.
+[PDE guide](pde.md#4-greeks-via-autodiff). Every PDE route takes one —
+equity, Heston and the short-rate models (Hull-White, G2++, Cheyette), whose
+grids are sized by the model's own volatility and mean reversion. A
+calibration that prices its basket on a PDE takes the basket's grids the
+same way (`swaption_basket_node(dynamic_configs=...)`). Routes with nothing
+dynamic to freeze (analytic, lattice) refuse a `dynamic_config` rather than
+ignore it, and `build_dynamic_config` returns `None` for them; Monte Carlo's
+frozen state is its `key`.
 
 The return value is always a `PricingResult` — `price`, the `method` actually
 used, `stderr` (`None` for methods that have no sampling error), and optional

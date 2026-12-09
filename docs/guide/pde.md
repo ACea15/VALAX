@@ -130,9 +130,42 @@ before tracing: increasing nodes, the read-off point covered, a barrier grid
 ending on the barrier, a 2-D grid for Heston. Why the grid is a dynamic input
 rather than part of `PDEConfig`:
 [tutorial § 1](tutorial-unified-pricing.md#three-kinds-of-input-differentiated-static-dynamic).
-The short-rate recipes (Hull-White, G2++, Cheyette) still size their grid from
-the model and do not take one yet
-([roadmap § 5.8](../roadmap.md#58-autodiff-greeks-through-numerical-engines)).
+
+**Short-rate recipes.** The Hull-White, G2++ and Cheyette grids are anchored at
+the origin (the state starts at zero) but **sized by the model**: a number of
+standard deviations of the state at the horizon, a function of σ and the mean
+reversions. `centred_state_grid` detaches that size, so model Greeks by
+autodiff are taken on a fixed grid — volga of a Hull-White 2Y×5Y payer at
+150 / 300 / 600 nodes was 139.24 / 140.76 / 139.38 with the width live (exact
+138.89) and is 138.93 / 138.93 / 138.92. Every short-rate recipe takes a
+`dynamic_config` (a `Grid1D` in the centred state for Hull-White and
+one-factor Cheyette, a `Grid2D` for G2++, two-factor and exact-`y` Cheyette;
+each axis must contain the origin), and `build_dynamic_config` builds the
+recipe's own:
+
+```python
+model = HullWhiteModel(mean_reversion=jnp.asarray(0.05), volatility=jnp.asarray(0.01))
+config = PDEConfig(n_spot=200, n_time=100)
+frozen = build_dynamic_config(bermudan, model, market, method="pde", config=config)
+
+def pv(vol, dynamic_config=None):
+    m = eqx.tree_at(lambda m: m.volatility, model, jnp.full_like(model.volatility, vol))
+    return price(bermudan, m, market, method="pde", config=config,
+                 dynamic_config=dynamic_config).price
+
+vega = jax.grad(pv)(0.01)                              # on a fixed grid
+h = 1e-6
+vega_fd = (pv(0.01 + h, frozen) - pv(0.01 - h, frozen)) / (2 * h)   # = vega to ~1e-9
+```
+
+Rebuilt per bump (`dynamic_config=None`) the difference adds the grid's move:
+1e-5 to 3e-3 relative on the Hull-White, G2++ and Cheyette routes measured in
+`tests/test_pde/test_dynamic_config.py`. A calibration that prices its basket
+on the PDE takes the basket's grids the same way
+([From Quotes to Risk](calibration-to-risk.md#rates-per-trade-model-calibration)).
+`cheyette_exact_price` takes `dynamic_config` directly, built by
+`cheyette_exact_dynamic_config`.
+
 Every Greek, by autodiff and by converged bump, with the grid per price and
 frozen: [Greeks § 6.5](../theory/greeks.md#65-which-greeks-to-trust-per-engine);
 the history of the defect:
@@ -528,8 +561,9 @@ Three things differ from the equity recipes, each for a concrete reason:
   per step only — see [§5.8](#58-time-dependent-volatility)), and the state
   starts at the origin, so `n_spot` counts state
   nodes and `spot_range` is a half-width in standard deviations of the short
-  rate at the horizon. No `stop_gradient` scaffolding is needed: the read-off
-  point \(x = 0\) is fixed.
+  rate at the horizon. The read-off point \(x = 0\) is fixed; the width,
+  sized by \(a\) and \(\sigma\), is detached from autodiff
+  ([§ 4](#the-grid-is-not-differentiated-and-can-be-held-fixed)).
 - **The edges impose zero curvature rather than a Dirichlet value**, because a
   callable bond has no closed-form far-field value — it depends on the whole
   remaining exercise schedule.

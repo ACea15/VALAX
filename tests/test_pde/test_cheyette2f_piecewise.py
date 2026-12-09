@@ -24,7 +24,12 @@ from valax.instruments.rates import BermudanSwaption, Swaption
 from valax.models.cheyette import CheyetteModel2F
 from valax.models.g2pp import G2PPModel
 from valax.pricing.analytic.swaptions import _annuity
-from valax.pricing.pde import PDEConfig2D, Scheme, pde_price_dispatch
+from valax.pricing.pde import (
+    PDEConfig2D,
+    Scheme,
+    pde_dynamic_config,
+    pde_price_dispatch,
+)
 from valax.pricing.pde.cheyette import cheyette_operator_2d, cheyette_operator_rows_2d
 from valax.pricing.pde.grids import Grid2D, centred_state_grid
 
@@ -189,14 +194,20 @@ class TestDifferentiationAndJIT:
 
     @pytest.mark.parametrize("field", ["volatility_1", "volatility_ratio"])
     def test_bucket_vega_matches_fd(self, field):
-        """Autodiff through the per-step operators vs FD of the same grid."""
+        """Autodiff through the per-step operators vs FD on the same grid.
+
+        The grid is sized by these parameters but detached from autodiff, so
+        the FD holds it at the base point (``dynamic_config``).
+        """
         s = _swaption(3, 5)
         model = _cheyette(0.5, -0.3)
         cfg = PDEConfig2D(n_x=41, n_y=41, n_time=30, x_range=6.0, scheme=Scheme.CRAIG_SNEYD)
+        grid = pde_dynamic_config(s, model, cfg)
 
-        def f(v):
+        def f(v, dynamic_config=None):
             return pde_price_dispatch(
-                s, eqx.tree_at(lambda m: getattr(m, field), model, v), cfg
+                s, eqx.tree_at(lambda m: getattr(m, field), model, v), cfg,
+                dynamic_config,
             ).price
 
         v0 = getattr(model, field)
@@ -204,5 +215,5 @@ class TestDifferentiationAndJIT:
         for i in range(v0.shape[0]):
             h = 1e-6 * float(v0[i])
             e = jnp.zeros(v0.shape[0]).at[i].set(h)
-            fd = (float(f(v0 + e)) - float(f(v0 - e))) / (2 * h)
-            assert grad[i] == pytest.approx(fd, rel=1e-4)
+            fd = (float(f(v0 + e, grid)) - float(f(v0 - e, grid))) / (2 * h)
+            assert grad[i] == pytest.approx(fd, rel=1e-6)

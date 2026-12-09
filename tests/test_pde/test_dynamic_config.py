@@ -11,6 +11,11 @@ once at a base point (``build_dynamic_config``) or tailored — holds it fixed:
 * it is data, not configuration: it traces under ``jit`` and batches under
   ``vmap`` without recompiling;
 * a route that would ignore it refuses it.
+
+Every PDE recipe takes one: the equity and Heston recipes, and the short-rate
+recipes (Hull-White, G2++, Cheyette one- and two-factor, exact-``y``
+Cheyette), whose state grid is sized by the model's own volatility and mean
+reversion.
 """
 
 from __future__ import annotations
@@ -21,7 +26,22 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.test_core.route_samples import (
+    MARKET as SR_MARKET,
+    SAMPLES,
+    bermudan as sr_bermudan,
+    caplet as sr_caplet,
+    cheyette as sr_cheyette,
+    cheyette2f as sr_cheyette2f,
+    fixed_bond as sr_fixed_bond,
+    g2pp as sr_g2pp,
+    hw as sr_hw,
+    swaption as sr_swaption,
+)
 from valax.core import MarketState, build_dynamic_config, price
+from valax.core.binding import bind_model
+from valax.core.pricing import available_methods
+from valax.core.resolve import resolve
 from valax.curves import DiscountCurve
 from valax.instruments.options import (
     AmericanOption,
@@ -29,7 +49,10 @@ from valax.instruments.options import (
     EquityBarrierOption,
     EuropeanOption,
 )
+from valax.instruments.rates import Swaption
 from valax.models.black_scholes import BlackScholesModel
+from valax.models.cheyette import CheyetteModel, CheyetteModel2F
+from valax.models.g2pp import G2PPModel
 from valax.models.heston import HestonModel
 from valax.models.hull_white import HullWhiteModel
 from valax.models.local_vol import LocalVolModel
@@ -42,8 +65,17 @@ from valax.pricing.pde import (
     pde_price,
     pde_price_dispatch,
 )
+from valax.pricing.pde.cheyette import (
+    cheyette_exact_dynamic_config,
+    cheyette_exact_price,
+)
 from valax.pricing.pde.dispatch import _REGISTRY, check_dynamic_config, grid_builder
-from valax.pricing.pde.grids import Grid1D, uniform_linear_grid, uniform_log_spot_grid
+from valax.pricing.pde.grids import (
+    Grid1D,
+    Grid2D,
+    uniform_linear_grid,
+    uniform_log_spot_grid,
+)
 from valax.surfaces import SVIVolSurface
 
 jax.config.update("jax_enable_x64", True)
@@ -222,23 +254,156 @@ def test_routes_without_a_grid_refuse_it(method, extra):
         price(instrument, model, _market(), method=method, dynamic_config=dc, **extra)
 
 
-def test_recipes_that_build_their_own_grid_refuse_it():
-    """The short-rate recipes are not migrated: a grid would be ignored."""
-    short_rate = [r for (i, m), r in _REGISTRY.items() if m is HullWhiteModel]
-    assert short_rate
+def test_a_recipe_that_builds_its_own_grid_refuses_it():
+    """A recipe that does not name ``dynamic_config`` would ignore a grid."""
+    def own_grid(*, instrument, model, config, spot):  # pragma: no cover
+        raise AssertionError("never called")
+
     dc = PDEDynamicConfig(grid=uniform_linear_grid(jnp.asarray(-0.1), jnp.asarray(0.1), n=10))
-    for recipe in short_rate:
-        with pytest.raises(ValueError, match="builds its own grid"):
-            check_dynamic_config(recipe, dc, "short-rate")
+    with pytest.raises(ValueError, match="builds its own grid"):
+        check_dynamic_config(own_grid, dc, "own grid")
+    check_dynamic_config(own_grid, None, "own grid")
+
+
+def test_every_registered_recipe_takes_a_grid_and_can_build_it():
+    """Each PDE recipe accepts a dynamic_config and has a builder for it."""
+    from valax.pricing.pde.dispatch import accepts_dynamic_config
+
+    for (instrument_cls, model_cls), recipe in _REGISTRY.items():
+        assert accepts_dynamic_config(recipe), (instrument_cls, model_cls)
+        assert grid_builder(instrument_cls, model_cls) is not None, (
+            instrument_cls, model_cls)
 
 
 def test_nothing_to_freeze_returns_none():
     instrument, model, _ = ROUTES["european"]
     assert build_dynamic_config(instrument, model, _market()) is None      # analytic
     assert build_dynamic_config(instrument, model, _market(), method="mc") is None
-    # The short-rate recipes build their own grid: no builder, nothing frozen.
-    for instrument_cls in [i for (i, m) in _REGISTRY if m is HullWhiteModel]:
-        assert grid_builder(instrument_cls, HullWhiteModel) is None
+
+
+# ── Short-rate routes (Hull-White, G2++, Cheyette) ───────────────────
+
+SHORT_RATE_MODELS = (HullWhiteModel, G2PPModel, CheyetteModel, CheyetteModel2F)
+SR_CFG_1D = PDEConfig(n_spot=40, n_time=20)
+SR_CFG_2D = PDEConfig2D(n_x=16, n_y=16, n_time=20)
+
+
+def _sr_config(model_cls):
+    return SR_CFG_2D if model_cls in (G2PPModel, CheyetteModel2F) else SR_CFG_1D
+
+
+SHORT_RATE_ROUTES = sorted(
+    ((i, m) for (i, m) in SAMPLES
+     if m in SHORT_RATE_MODELS and "pde" in available_methods(i, m)),
+    key=lambda im: (im[1].__name__, im[0].__name__),
+)
+
+
+@pytest.mark.parametrize(
+    "instrument_cls, model_cls", SHORT_RATE_ROUTES,
+    ids=[f"{i.__name__}-{m.__name__}" for i, m in SHORT_RATE_ROUTES],
+)
+def test_short_rate_frozen_at_the_base_point_reproduces_the_price(
+    instrument_cls, model_cls
+):
+    sample = SAMPLES[(instrument_cls, model_cls)]()
+    config = _sr_config(model_cls)
+    dc = build_dynamic_config(sample.instrument, sample.model, SR_MARKET,
+                              method="pde", config=config)
+    two_d = model_cls in (G2PPModel, CheyetteModel2F)
+    assert isinstance(dc.grid, Grid2D if two_d else Grid1D)
+    plain = price(sample.instrument, sample.model, SR_MARKET, method="pde",
+                  config=config).price
+    frozen = price(sample.instrument, sample.model, SR_MARKET, method="pde",
+                   config=config, dynamic_config=dc).price
+    assert float(frozen) == float(plain)
+
+
+@pytest.mark.parametrize("make", [sr_swaption, sr_caplet, sr_fixed_bond],
+                         ids=["swaption", "caplet", "bond"])
+def test_exact_y_cheyette_frozen_at_the_base_point_reproduces_the_price(make):
+    instrument = make()
+    model = bind_model(sr_cheyette(), instrument,
+                       resolve(instrument, sr_cheyette(), SR_MARKET), SR_MARKET)
+    config = PDEConfig2D(n_x=20, n_y=16, n_time=20)
+    dc = cheyette_exact_dynamic_config(instrument, model, config)
+    plain = cheyette_exact_price(instrument, model, config).price
+    assert float(cheyette_exact_price(instrument, model, config, dc).price) == float(plain)
+
+
+SR_BUMPED = {
+    "hw swaption": (sr_swaption, sr_hw, PDEConfig(n_spot=200, n_time=100),
+                    lambda m: m.volatility),
+    "hw bermudan": (sr_bermudan, sr_hw, PDEConfig(n_spot=200, n_time=100),
+                    lambda m: m.mean_reversion),
+    "g2pp bermudan": (sr_bermudan, sr_g2pp, PDEConfig2D(n_x=40, n_y=40, n_time=50),
+                      lambda m: m.volatility_x),
+    "cheyette 2f swaption": (sr_swaption, sr_cheyette2f,
+                             PDEConfig2D(n_x=40, n_y=40, n_time=50),
+                             lambda m: m.volatility_1),
+}
+
+
+@pytest.mark.parametrize("name", list(SR_BUMPED))
+def test_short_rate_bumps_on_the_frozen_grid_match_autodiff(name):
+    """A central difference on the frozen grid is the derivative autodiff
+    takes (the grid's width is detached); rebuilding the grid per price adds
+    the grid's own move, measured at 1e-5 to 3e-3 relative on these routes."""
+    make, make_model, config, where = SR_BUMPED[name]
+    instrument, model = make(), make_model()
+    base = where(model)
+
+    def value(scale, dynamic_config=None):
+        bumped = eqx.tree_at(where, model, base * scale)
+        return price(instrument, bumped, SR_MARKET, method="pde", config=config,
+                     dynamic_config=dynamic_config).price
+
+    dc = build_dynamic_config(instrument, model, SR_MARKET, method="pde", config=config)
+    ad = float(jax.grad(value)(jnp.asarray(1.0)))
+    h = 1e-5
+    fd = (float(value(1 + h, dc)) - float(value(1 - h, dc))) / (2 * h)
+    np.testing.assert_allclose(fd, ad, rtol=1e-7)
+
+
+def test_short_rate_grid_must_contain_the_origin():
+    sample = SAMPLES[(Swaption, HullWhiteModel)]()
+    grid = uniform_linear_grid(jnp.asarray(0.01), jnp.asarray(0.1), n=40)
+    with pytest.raises(ValueError, match="does not cover"):
+        price(sample.instrument, sample.model, SR_MARKET, method="pde",
+              config=SR_CFG_1D, dynamic_config=PDEDynamicConfig(grid=grid))
+
+
+def test_short_rate_grid_must_match_the_dimension():
+    hw_sample = SAMPLES[(Swaption, HullWhiteModel)]()
+    g2_sample = SAMPLES[(Swaption, G2PPModel)]()
+    one_d = build_dynamic_config(hw_sample.instrument, hw_sample.model, SR_MARKET,
+                                 method="pde", config=SR_CFG_1D)
+    two_d = build_dynamic_config(g2_sample.instrument, g2_sample.model, SR_MARKET,
+                                 method="pde", config=SR_CFG_2D)
+    with pytest.raises(TypeError, match="Grid1D"):
+        price(hw_sample.instrument, hw_sample.model, SR_MARKET, method="pde",
+              config=SR_CFG_1D, dynamic_config=two_d)
+    with pytest.raises(TypeError, match="Grid2D"):
+        price(g2_sample.instrument, g2_sample.model, SR_MARKET, method="pde",
+              config=SR_CFG_2D, dynamic_config=one_d)
+
+
+def test_short_rate_dynamic_config_is_traced_data():
+    """A vol ladder on one fixed grid, batched under vmap in one compile."""
+    sample = SAMPLES[(Swaption, HullWhiteModel)]()
+    dc = build_dynamic_config(sample.instrument, sample.model, SR_MARKET,
+                              method="pde", config=SR_CFG_1D)
+
+    def one(vol, dynamic_config):
+        model = eqx.tree_at(lambda m: m.volatility, sample.model,
+                            jnp.full_like(sample.model.volatility, vol))
+        return price(sample.instrument, model, SR_MARKET, method="pde",
+                     config=SR_CFG_1D, dynamic_config=dynamic_config).price
+
+    vols = jnp.array([0.008, 0.01, 0.012])
+    batched = eqx.filter_jit(eqx.filter_vmap(one, in_axes=(0, None)))(vols, dc)
+    np.testing.assert_allclose(batched, jnp.stack([one(v, dc) for v in vols]),
+                               rtol=1e-12)
 
 
 def test_dispatch_level_matches_the_route():

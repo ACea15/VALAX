@@ -842,11 +842,15 @@ def _basket_provenance(
 
 
 def _trade_data(
-    basket: tuple, template: Any, weights: Float[Array, " n"] | None
+    basket: tuple,
+    template: Any,
+    weights: Float[Array, " n"] | None,
+    dynamic_configs: tuple | None = None,
 ) -> dict:
-    """The ``inputs.data`` block of a basket fit: basket, template, weights.
+    """The ``inputs.data`` block of a basket fit.
 
-    Everything the residual reads that is neither a quote, the upstream
+    Basket, template, weights and the per-instrument dynamic configs:
+    everything the residual reads that is neither a quote, the upstream
     market nor a fixed input. Carried as pytree leaves so a result returned
     from ``jit`` / ``vmap`` (where the basket may be traced) closes over no
     tracer.
@@ -855,7 +859,59 @@ def _trade_data(
         jnp.ones((len(basket),)) if weights is None
         else jnp.asarray(weights, dtype=jnp.float64)
     )
-    return {"basket": tuple(basket), "template": template, "weights": w}
+    dcs = (None,) * len(basket) if dynamic_configs is None else tuple(dynamic_configs)
+    return {"basket": tuple(basket), "template": template, "weights": w,
+            "dynamic_configs": dcs}
+
+
+def _check_dynamic_configs(name: str, dynamic_configs: Any, n: int) -> tuple | None:
+    """Validate a basket node's ``dynamic_configs`` (one per instrument)."""
+    if dynamic_configs is None:
+        return None
+    dcs = tuple(dynamic_configs)
+    if len(dcs) != n:
+        raise ValueError(
+            f"swaption_basket_node({name!r}): {len(dcs)} dynamic configs for "
+            f"{n} basket instruments (pass one per instrument, or None)."
+        )
+    return dcs
+
+
+def basket_dynamic_configs(
+    basket: Sequence[Any],
+    model: Any,
+    market: Any,
+    *,
+    method: str = "pde",
+    config: Any = None,
+) -> tuple:
+    """The dynamic config (grid) of each basket instrument at a fitted model.
+
+    Pass the result as ``dynamic_configs`` to :func:`swaption_basket_node`
+    to recalibrate on the grids of a base fit: a basket priced by a PDE
+    builds each instrument's grid from the model, so a bumped recalibration
+    would otherwise solve on grids that moved with the re-fitted
+    parameters. Held fixed, the bumped fits differ from the base fit only
+    through the inputs — which is the map the adjoint and autodiff quote
+    risk differentiate (grid placement is detached from autodiff).
+
+    Args:
+        basket: The calibration instruments.
+        model: The fitted model (e.g. ``result.value`` of the base fit).
+        market: The market the base fit was calibrated against.
+        method: The basket's pricing method.
+        config: The basket's pricing config.
+
+    Returns:
+        One :class:`~valax.pricing.pde.config.PDEDynamicConfig` (or
+        ``None`` for a route with nothing to freeze) per instrument.
+    """
+    from valax.core.pricing import build_dynamic_config
+
+    return tuple(
+        build_dynamic_config(inst, model, market, method=method, config=config)
+        for inst in basket
+    )
 
 
 def _with_data(inputs: LevelInputs, data: Any) -> LevelInputs:
@@ -1212,6 +1268,7 @@ def _coterminal_bootstrap_node(
     method: str,
     config: Any,
     settings: SolverSettings | None,
+    dynamic_configs: tuple | None = None,
 ) -> CalibrationNode:
     """The ``mode="coterminal_bootstrap"`` branch of :func:`swaption_basket_node`."""
     from valax.calibration.solve import triangular_root_level
@@ -1255,7 +1312,7 @@ def _coterminal_bootstrap_node(
         )
     fallback = jnp.broadcast_to(v0, (n,))
     labels = target_keys or _exercise_labels(name, basket)
-    data = _trade_data(basket, template, None)
+    data = _trade_data(basket, template, None, dynamic_configs)
 
     def with_fixed(model: Any, inputs: LevelInputs) -> Any:
         """The template with its held-fixed fields set from ``p``."""
@@ -1292,7 +1349,8 @@ def _coterminal_bootstrap_node(
 
         model = assemble(theta, inputs)
         inst = inputs.data["basket"][k]
-        p = price(inst, model, inputs.upstream, method=method, config=config).price
+        p = price(inst, model, inputs.upstream, method=method, config=config,
+                  dynamic_config=inputs.data["dynamic_configs"][k]).price
         t = _basket_target(inputs, k, cube_id, target_keys)
         scale = jnp.maximum(jnp.abs(t), 1e-8) if relative else 1.0
         return (p - t) / scale
@@ -1345,6 +1403,7 @@ def swaption_basket_node(
     config: Any = None,
     settings: SolverSettings | None = None,
     mode: str = "least_squares",
+    dynamic_configs: Sequence[Any] | None = None,
 ) -> CalibrationNode:
     r"""A pricing model fitted per trade to a swaption basket, off the cube.
 
@@ -1417,13 +1476,21 @@ def swaption_basket_node(
             :data:`~valax.calibration.basket.BASKET_SETTINGS` (least squares)
             or Newton at 1e-12 (bootstrap).
         mode: ``"least_squares"`` or ``"coterminal_bootstrap"`` (static).
+        dynamic_configs: One dynamic config per basket instrument (the grid
+            each is priced on, for a PDE basket), traced data like the
+            basket; ``None`` builds every grid from the model being fitted.
+            Build them at a base fit with :func:`basket_dynamic_configs` to
+            recalibrate on fixed grids — the map that the adjoint and
+            autodiff quote risk differentiate, since grid placement is
+            detached from autodiff. At the base inputs the fit is unchanged.
 
     Returns:
         A model-scope :class:`~valax.calibration.chain.CalibrationNode`.
 
     Raises:
-        ValueError: If ``target_keys`` does not match the basket length, the
-            mode is unknown, or a bootstrap is mis-specified
+        ValueError: If ``target_keys`` or ``dynamic_configs`` does not match
+            the basket length, the mode is unknown, or a bootstrap is
+            mis-specified
             (weights given, not exactly one transformed field, a template
             volatility of the wrong length, or concrete basket expiries that
             are not strictly increasing).
@@ -1446,18 +1513,20 @@ def swaption_basket_node(
         )
     transforms = dict(transforms)
     fixed_fields = dict(fixed_fields or {})
+    dynamic_configs = _check_dynamic_configs(name, dynamic_configs, n)
     if mode == "coterminal_bootstrap":
         return _coterminal_bootstrap_node(
             name, template=template, basket=basket, cube_id=cube_id,
             transforms=transforms, fixed_fields=fixed_fields,
             target_keys=targets_keyed, weights=weights, relative=relative,
             method=method, config=config, settings=settings,
+            dynamic_configs=dynamic_configs,
         )
     settings = BASKET_SETTINGS if settings is None else settings
     # The basket, its weights and the template may be traced (a node built
     # inside ``eqx.filter_vmap`` per trade): they travel as ``inputs.data``
     # leaves, never closed over by the static residual / assemble maps.
-    data = _trade_data(basket, template, weights)
+    data = _trade_data(basket, template, weights, dynamic_configs)
     theta0 = {
         f: transforms[f].to_unconstrained(jnp.asarray(getattr(template, f)))
         for f in transforms
@@ -1475,8 +1544,9 @@ def swaption_basket_node(
         model = assemble(theta, inputs)
         market = inputs.upstream
         prices = jnp.stack([
-            price(inst, model, market, method=method, config=config).price
-            for inst in inputs.data["basket"]
+            price(inst, model, market, method=method, config=config,
+                  dynamic_config=dc).price
+            for inst, dc in zip(inputs.data["basket"], inputs.data["dynamic_configs"])
         ])
         t = targets(inputs)
         scale = jnp.maximum(jnp.abs(t), 1e-8) if relative else jnp.ones_like(t)
@@ -1506,6 +1576,7 @@ __all__ = [
     "EXACT_SETTINGS",
     "FIT_SETTINGS",
     "QUOTE_FORMS",
+    "basket_dynamic_configs",
     "curve_graph_node",
     "equity_forward",
     "instrument_quotes",

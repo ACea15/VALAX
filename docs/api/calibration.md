@@ -164,6 +164,8 @@ bootstrap of a piecewise-constant σ(t)
 
 ::: valax.calibration.nodes.swaption_basket_node
 
+::: valax.calibration.nodes.basket_dynamic_configs
+
 ::: valax.calibration.nodes.BASKET_MODES
 
 ## Short-rate basket fits

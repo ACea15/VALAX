@@ -228,15 +228,17 @@ def _hw_price_in_strike(config):
     return f
 
 
-def _g2_price_in_sigma(config):
+def _g2_price_in_strike(config):
+    model = G2PPModel(
+        mean_reversion_x=jnp.array(0.5), mean_reversion_y=jnp.array(0.1),
+        volatility_x=jnp.array(0.01), volatility_ratio=jnp.array(0.8),
+        correlation=jnp.array(-0.7), initial_curve=_CURVE,
+    )
+
     @eqx.filter_jit
-    def f(sigma):
-        model = G2PPModel(
-            mean_reversion_x=jnp.array(0.5), mean_reversion_y=jnp.array(0.1),
-            volatility_x=sigma, volatility_ratio=jnp.array(0.008) / sigma,
-            correlation=jnp.array(-0.7), initial_curve=_CURVE,
-        )
-        return pde_price_dispatch(_BERMUDAN, model, config).price
+    def f(strike):
+        trade = eqx.tree_at(lambda b: b.strike, _BERMUDAN, strike)
+        return pde_price_dispatch(trade, model, config).price
 
     return f
 
@@ -249,8 +251,13 @@ def _fd_by_step(f, x0, rel_steps):
 
 
 # The base point for G2++ sits next to a node crossing of the pointwise
-# price (found by a 401-point scan of sigma_x on [0.0095, 0.0105]).
-_G2_SIGMA_AT_A_KINK = 0.0095225
+# price: the strike moves the exercise boundary across the fixed nodes (found
+# by a 401-point scan of the strike on [0.04048, 0.04052]). The grid is sized
+# by the model, not the strike, so it stays put. (A scan in sigma_x used to
+# find kinks too, but those were the grid's own nodes sliding as its width
+# followed sigma_x; the width is now detached from autodiff, and on a fixed
+# grid the price is smooth there.)
+_G2_STRIKE_AT_A_KINK = 0.0405032
 _STEPS = (1e-3, 1e-4, 1e-5, 1e-6)
 
 
@@ -279,8 +286,8 @@ class TestBermudanIsC1:
         assert jump_ratio(prices[False]) > 100.0
 
     def test_g2pp_fd_consistent_across_steps_and_equals_grad(self):
-        f = _g2_price_in_sigma(_G2_CFG)
-        x0 = _G2_SIGMA_AT_A_KINK
+        f = _g2_price_in_strike(_G2_CFG)
+        x0 = _G2_STRIKE_AT_A_KINK
         grad = float(jax.grad(f)(jnp.asarray(x0)))
         fds = _fd_by_step(f, x0, _STEPS[1:])
         np.testing.assert_allclose(fds, grad, rtol=1e-6)
@@ -288,12 +295,13 @@ class TestBermudanIsC1:
         assert _fd_by_step(f, x0, _STEPS[:1])[0] == pytest.approx(grad, rel=5e-5)
 
     def test_g2pp_pointwise_price_is_kinked_there(self):
-        """Anti-vacuity: without smoothing the same point straddles a kink."""
-        f = _g2_price_in_sigma(PDEConfig2D(
+        """Anti-vacuity: without smoothing the same point straddles a kink
+        (measured spread of the four differences: 6.3e-3 relative)."""
+        f = _g2_price_in_strike(PDEConfig2D(
             n_x=41, n_y=41, n_time=40, x_range=5.0, smooth_payoff=False
         ))
-        fds = _fd_by_step(f, _G2_SIGMA_AT_A_KINK, _STEPS)
-        assert np.ptp(fds) / abs(np.mean(fds)) > 1e-4
+        fds = _fd_by_step(f, _G2_STRIKE_AT_A_KINK, _STEPS)
+        assert np.ptp(fds) / abs(np.mean(fds)) > 1e-3
 
 
 class TestSecondOrderConvergence:

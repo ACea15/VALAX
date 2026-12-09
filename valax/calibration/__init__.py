@@ -126,6 +126,7 @@ _LAZY = {
         "optionlet_sabr_node",
         "coterminal_swaptions",
         "swaption_basket_node",
+        "basket_dynamic_configs",
         "BASKET_MODES",
     ),
 }

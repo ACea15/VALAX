@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from valax.pricing.pde.grids import (
+    centred_state_grid,
     Grid1D,
     Grid2D,
     log_spot_variance_grid,
@@ -84,6 +85,15 @@ def test_log_spot_grid_detaches_spot_but_keeps_center():
     assert abs(float(center(spot)) - float(jnp.log(spot))) < 0.05
     # Backward: node positions do NOT co-move with spot under autodiff.
     assert float(jax.grad(center)(spot)) == 0.0
+
+
+def test_centred_state_grid_detaches_its_width():
+    """The short-rate grid is sized by the model's std dev but never moves
+    with it under autodiff (it stretched across the exercise boundary)."""
+    nodes = lambda s: centred_state_grid(s, n=9, half_width=5.0).nodes
+    std = jnp.array(0.012)
+    assert np.all(np.asarray(jax.jacfwd(nodes)(std)) == 0.0)
+    np.testing.assert_allclose(float(nodes(std)[-1]), 5.0 * 0.012 * 8 / 10, rtol=1e-12)
 
 
 def test_log_spot_grid_detaches_vol_and_expiry_but_keeps_width():

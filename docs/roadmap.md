@@ -15,7 +15,7 @@ This roadmap organizes every missing piece into prioritized tiers. Each tier unl
 | **Instruments** | **Priced:** `EuropeanOption`, `AmericanOption`, `EquityBarrierOption`, `AsianOption`, `LookbackOption`, `VarianceSwap`, `DigitalOption`, `SpreadOption`, `WorstOfBasketOption`; `ZeroCouponBond`, `FixedRateBond`, `FloatingRateBond`, `CallableBond`, `PuttableBond`; `Caplet`, `Cap`, `InterestRateSwap`, `Swaption`, `BermudanSwaption`, `OISSwap`, `CrossCurrencySwap`, `TotalReturnSwap`, `CMSSwap`, `CMSSpreadSwap`, `CMSCapFloor`, `RangeAccrual`; `ZeroCouponInflationSwap`, `YearOnYearInflationSwap`, `InflationCapFloor`; `FXForward`, `FXVanillaOption`; `FixedLeg`, `FloatingLeg`, `MultiLegSwap` — the leg representation, carrying compounding conventions, an amortising notional and a curve descriptor **per leg** ([Tier 1.4](#14-trade-representation-and-cashflow-engine)). **Pytree defined, pricer on the roadmap:** `ConvertibleBond`, `CompoundOption`, `ChooserOption`, `Autocallable`, `Cliquet`, `FXBarrierOption`, `QuantoOption`, `TARF`, `FXSwap`, `CDS`, `CDOTranche` |
 | **Models** | Black-Scholes, **Heston (MC + Fang-Oosterlee COS semi-analytic)**, SABR (analytic + MC), LMM (MC with PCA factors), **Hull-White (analytic ZCB, trinomial tree, MC, PDE)**, **G2++ (two-factor Gaussian; MC + PDE)**, **Cheyette (quasi-Gaussian 1F/2F skew; MC + PDE)** — all three short-rate models with constant or piecewise-constant σ(t), **Local Volatility (Dupire from SVI/SABR/Grid surfaces; MC + PDE)**, **SLV (Heston × leverage; MC)**, **Multi-asset GBM (correlated)** |
 | **Pricing** | Black-Scholes, Black-76, Bachelier, SABR analytic; **Heston Fang-Oosterlee COS**; **Dupire local vol (Gatheral IV-space)**; Monte Carlo (GBM, Heston, SABR, Local Vol, **SLV**, **multi-asset GBM**, LMM, **Hull-White**, **G2++**, **Cheyette**); Crank-Nicolson 1-D PDE; **2-D ADI PDE (Heston)**; **short-rate PDE (Hull-White, G2++, Cheyette)**; CRR binomial tree; Hull-White trinomial tree |
-| **Greeks** | 1st order (delta, vega, rho) and 2nd order (gamma, vanna, volga) via autodiff; key-rate durations via curve pytree differentiation; `mode=` on every sensitivity function — reverse (default), forward or finite differences, same pytree back; the equity PDE grid held fixed for bumps (`dynamic_config`). **Known defects (open):** CRR-tree gamma / vanna / volga and Monte Carlo gamma / vanna / volga by autodiff are wrong; short-rate PDE grids still move with σ ([§ 5.8](#58-autodiff-greeks-through-numerical-engines)) |
+| **Greeks** | 1st order (delta, vega, rho) and 2nd order (gamma, vanna, volga) via autodiff; key-rate durations via curve pytree differentiation; `mode=` on every sensitivity function — reverse (default), forward or finite differences, same pytree back; every PDE grid (equity, Heston, short-rate) detached from autodiff and held fixed for bumps and recalibrations (`dynamic_config`). **Known defects (open):** CRR-tree gamma / vanna / volga, Monte Carlo gamma / vanna / volga by autodiff, and Hull-White-tree volga in the money are wrong ([§ 5.8](#58-autodiff-greeks-through-numerical-engines)) |
 | **Curves** | `DiscountCurve` with log-linear interpolation, flat extrapolation (the only interpolation mode shipped). Keyed multi-curve container `CurveGraph` / `CurveSpec`; joint multi-curve Newton bootstrap `bootstrap_curve_graph` over 11 quote types, returning a `CalibrationResult` (traceable convergence, repricing residuals, `condition_number()`; fitted quotes via `fitted_curve_quotes`); market-quote sensitivity `quote_jacobian` via implicit differentiation; `SurvivalCurve`, `InflationCurve`, `FixingHistory`, pluggable futures-convexity hooks |
 | **Dates** | Act/360, Act/365, **Act/Act (ISDA, exact)**, 30/360, **Bus/252**; ordinal-based date arithmetic; schedule generation with day-of-month preservation, end-of-month rolls and short/long front/back **stubs**, returning `(accrual_start, accrual_end, payment_dates)`; **accrued interest and clean/dirty prices**; **business-day calendars and adjustment** for TARGET, SOFR/SIFMA, NYSE, London, Tokyo and Brazil, with union/intersection for cross-currency ([Tier 1.3](#13-business-calendars-and-holiday-schedules)). Adjustment is opt-in — the default convention remains `"unadjusted"` |
 | **Calibration** | SABR, Heston, **Hull-White, G2++, Cheyette (1F/2F)**, and **SLV leverage** calibration with LM / BFGS / Optax solvers; parameter constraint transforms. Curve bootstrap (sequential, simultaneous, joint `CurveGraph`) with implicit-diff quote Jacobian; survival curves from CDS spreads via the closed-form credit-triangle approximation (*not* a repricing bootstrap — see [3.4](#34-credit-derivatives)); SABR / SVI vol surfaces, **swaption cube, optionlet surface** |
@@ -1526,22 +1526,49 @@ same kinks); interim routes are on the
   `tests/test_pde/test_grids.py`, the "PDE, frozen grid" row of
   [Greeks § 6.5](theory/greeks.md#65-which-greeks-to-trust-per-engine).
   See [Numerical Pitfalls 7](architecture/numerical-pitfalls.md#7-autodiff-differentiates-the-function-you-wrote-a-mesh-that-moves-with-the-input)
-- [ ] **PDE: the short-rate grids** — the Hull-White, G2++ and Cheyette
-  recipes size `centred_state_grid` from the model's σ (and the exact-`y`
-  Cheyette grid from `ybar`) inside the solve, detach nothing, and refuse a
-  passed grid. Same split as the equity recipes (detach in the builder,
-  register a grid builder, accept `dynamic_config`), after measuring with
-  `derivative_study`: their payoff smoothing may already tame the move, and
-  their gradients feed calibration and quote-risk chains
+- [x] **PDE: the short-rate grids** — `centred_state_grid` detaches the
+  standard deviation that sizes it (and `_exact_y_grid` its accumulator
+  axis), so the Hull-White, G2++ and Cheyette (1F, 2F, exact-`y`) grids no
+  longer stretch with σ and the mean reversions under autodiff; prices
+  bit-identical (63 route prices). Volga of a 2Y×5Y Hull-White payer struck
+  1.4 points in the money, at
+  150 / 300 / 600 nodes: 139.24 / 140.76 / 139.38 before (exact 138.89),
+  138.93 / 138.93 / 138.92 after. Every short-rate recipe takes
+  `dynamic_config` and registers its grid builder, sharing one horizon rule
+  (`rates_payoffs.short_rate_horizon`) with the recipe; `cheyette_exact_price`
+  takes one too (`cheyette_exact_dynamic_config`). Basket calibrations take
+  the basket's grids (`swaption_basket_node(dynamic_configs=)`,
+  `basket_dynamic_configs`), so a full-recalibration FD runs on the grids the
+  adjoint differentiates: FD = adjoint to ≤ 5.3e-6 on HW, G2++, Cheyette 1F
+  and 2F (up to 1.8e-3 with grids rebuilt per bump). Gates:
+  `tests/test_pde/test_dynamic_config.py` (short-rate section),
+  `tests/test_greeks/test_short_rate_derivatives.py` (the Hull-White map of
+  [Greeks § 6.5](theory/greeks.md#65-which-greeks-to-trust-per-engine)), the
+  recalibration FDs of `tests/test_calibration/test_per_trade_basket.py` /
+  `test_coterminal_bootstrap.py`
 - [ ] **Tree Greeks** — CRR (`binomial_price`) autodiff gamma is exactly
   zero and delta converges like $1/\sqrt{n}$, because nodes move with spot
   and vol. Options: a lattice on `stop_gradient(spot)` with an interpolated
   read-off, a smoothed terminal payoff, or documented bump-only Greeks. Same
   entry 7
-- [ ] **Audit other meshes sized by a differentiated input** —
-  `centred_state_grid` for the short-rate PDEs (item above), Hull-White tree
-  spacing $\Delta x = \sigma\sqrt{3\,\Delta t}$ (bucketed vega); the barrier
-  PDE half-width is detached with the equity recipes
+- [ ] **Hull-White tree: level spacing moves with σ** — the tree's levels
+  are $\Delta x = \sigma\sqrt{3\,\Delta t}$ apart. Measured on a 2Y×5Y
+  swaption (Greeks § 6.5): vega and $\partial V/\partial a$ are right, the
+  cross Greek is within 1.1% (in the money, from 1.3% at 100 steps), but
+  volga one point in the money is 3.7% low with autodiff =
+  converged bump, not converging (error 4.31 → 3.60 from 100 to 200 steps).
+  On the general tree (`price(method="lattice")`, four σ(t) buckets,
+  3Y×5Y European against Jamshidian and a 1–4Y Bermudan against a
+  1200×600 frozen-grid PDE), bucketed vega — what per-trade calibration risk
+  reads — is within 0.53% at 200 steps (most ≤ 0.3%) with autodiff = converged bump,
+  and ∂V/∂a within 0.12%; at the money the bucket volgas are within 0.74%.
+  One point in the money they are 2.2–2.6% off and oscillate with the step
+  count (European volga₂ −7.2% → +2.2%, Bermudan volga₂ −9.1% → −2.6%), the
+  same second-order defect. Options as for the CRR tree: a
+  fixed level grid at `stop_gradient(σ)` with live branching
+  probabilities, or documented bump Greeks. The other suspects of the audit
+  are done: the barrier half-width (equity item) and `centred_state_grid`
+  (short-rate item)
 - [x] **Sensitivity modes over `price()`** — `mode=` on every sensitivity
   function (`market_risk`, `market_gradient`, `model_gradient`, `spot_delta`,
   `curve_pillar_deltas`, `dual_delta`, `theta`, `market_greeks`, `greeks()`,

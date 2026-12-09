@@ -21,13 +21,14 @@ import pytest
 
 from valax.calibration import (
     CalibrationChain,
+    basket_dynamic_configs,
     calibrate_market,
     calibrate_model,
     coterminal_swaptions,
     positive,
     swaption_basket_node,
 )
-from valax.core.pricing import price
+from valax.core.pricing import build_dynamic_config, price
 from valax.dates.daycounts import year_fraction
 from valax.greeks.quote_risk import (
     quote_risk_adjoint,
@@ -378,11 +379,17 @@ class TestBermudanRisk:
     def test_matches_full_recalibration_fd(self, setup, risks):
         adj, _ = risks
         node = setup["node"]
+        # The Bermudan's grid at the base point, held across the bumps: the
+        # quote risk is the derivative on the base price's grid (detached
+        # from autodiff). The basket is priced in closed form (Jamshidian).
+        grid = build_dynamic_config(setup["trade"], setup["result"].value,
+                                    setup["calibrated"].market, method="pde", config=CFG)
 
         def pv(q, p):
             cal = calibrate_market(setup["chain"], q, p)
             model = node.calibrate(q, cal.market, p).value
-            return price(setup["trade"], model, cal.market, method="pde", config=CFG).price
+            return price(setup["trade"], model, cal.market, method="pde", config=CFG,
+                         dynamic_config=grid).price
 
         pv = eqx.filter_jit(pv)
         q, p = setup["quotes"], setup["fixed"]
@@ -397,7 +404,8 @@ class TestBermudanRisk:
                 got = float(adj.fixed[key])
             fd = float((up - dn) / (2 * h))
             assert abs(fd) > 0.0, key
-            np.testing.assert_allclose(got, fd, rtol=5e-4, err_msg=key)
+            # On the base fit's grids: observed <= 4.7e-6.
+            np.testing.assert_allclose(got, fd, rtol=5e-5, err_msg=key)
 
 
 # ── G2++: σ(t) bootstrapped at a fixed volatility ratio ────────────────
@@ -546,7 +554,7 @@ CH_CFG = PDEConfig(n_spot=101, n_time=60, spot_range=5.0)
 CH_FIXED = {"CH.KAPPA": 0.03, "CH.BETA": 0.3}
 
 
-def _ch_node(world, basket, name="ch_boot"):
+def _ch_node(world, basket, name="ch_boot", dynamic_configs=None):
     from valax.models.cheyette import CheyetteModel
 
     keys = tuple(f"{name}.TARGET.{i}" for i in range(len(basket)))
@@ -562,8 +570,30 @@ def _ch_node(world, basket, name="ch_boot"):
         mode="coterminal_bootstrap",
         method="pde",
         config=CH_CFG,
+        dynamic_configs=dynamic_configs,
     )
     return node, keys
+
+
+def _frozen_reval(s, node_builder, cfg):
+    """Full recalibration on the base fit's grids (basket and Bermudan).
+
+    The basket is priced on the PDE, so each bumped recalibration would
+    otherwise solve its basket, and the Bermudan, on grids rebuilt from the
+    re-fitted model; the adjoint differentiates the map on fixed grids.
+    """
+    model, market = s["result"].value, s["calibrated"].market
+    node = node_builder(basket_dynamic_configs(s["basket"], model, market,
+                                               method="pde", config=cfg))
+    grid = build_dynamic_config(s["trade"], model, market, method="pde", config=cfg)
+
+    def pv(q, p):
+        cal = calibrate_market(s["chain"], q, p)
+        fitted = node.calibrate(q, cal.market, p).value
+        return price(s["trade"], fitted, cal.market, method="pde", config=cfg,
+                     dynamic_config=grid).price
+
+    return eqx.filter_jit(pv)
 
 
 @pytest.fixture(scope="module")
@@ -645,12 +675,8 @@ class TestCheyetteBootstrap:
         rec = reconcile_quote_risk(adj, auto, rtol=1e-6, atol=1e-10)
         assert rec.ok, (rec.mismatched, rec.max_abs_diff)
 
-        def pv(q, p):
-            cal = calibrate_market(s["chain"], q, p)
-            model = node.calibrate(q, cal.market, p).value
-            return price(s["trade"], model, cal.market, method="pde", config=CH_CFG).price
-
-        pv = eqx.filter_jit(pv)
+        pv = _frozen_reval(
+            s, lambda dcs: _ch_node(s["world"], s["basket"], dynamic_configs=dcs)[0], CH_CFG)
         q, p = s["quotes"], s["fixed"]
         for kind, key, h in [("q", "USD.OIS.5Y", 1e-5), ("q", "USD.SWPN.2Yx5Y.+0", 1e-5),
                              ("p", "CH.BETA", 1e-4), ("p", s["target_keys"][1], 1e-5)]:
@@ -662,7 +688,8 @@ class TestCheyetteBootstrap:
                 got = float(adj.fixed[key])
             fd = float((up - dn) / (2 * h))
             assert abs(fd) > 0.0, key
-            np.testing.assert_allclose(got, fd, rtol=5e-4, err_msg=key)
+            # On the base fit's grids: observed <= 4.7e-6.
+            np.testing.assert_allclose(got, fd, rtol=5e-5, err_msg=key)
 
 
 # ── Cheyette 2F: σ₁(t) bootstrapped on the frozen-y 2-D PDE ─────────────
@@ -675,9 +702,27 @@ CH2_FIXED = {"CH2.K1": 0.5, "CH2.K2": 0.05, "CH2.B1": 0.2, "CH2.B2": 0.1,
              "CH2.RHO": -0.6, "CH2.RATIO": 0.8}
 
 
-def _ch2_state(n_ex):
+def _ch2_node(basket, keys, dynamic_configs=None):
     from valax.models.cheyette import CheyetteModel2F
 
+    return swaption_basket_node(
+        "ch2_boot",
+        template=CheyetteModel2F(
+            mean_reversion_1=jnp.asarray(0.5), mean_reversion_2=jnp.asarray(0.05),
+            volatility_1=jnp.asarray(0.008), volatility_ratio=jnp.asarray(0.8),
+            skew_1=jnp.asarray(0.2), skew_2=jnp.asarray(0.1), correlation=jnp.asarray(-0.6),
+        ),
+        basket=basket, cube_id=VOLS.cube_id,
+        transforms={"volatility_1": positive()},
+        fixed_fields={"mean_reversion_1": "CH2.K1", "mean_reversion_2": "CH2.K2",
+                      "skew_1": "CH2.B1", "skew_2": "CH2.B2", "correlation": "CH2.RHO",
+                      "volatility_ratio": "CH2.RATIO"},
+        target_keys=keys, mode="coterminal_bootstrap", method="pde", config=CH2_CFG,
+        dynamic_configs=dynamic_configs,
+    )
+
+
+def _ch2_state(n_ex):
     rates = RatesWorldSpec(pillar_years=(1, 2, 3, 5, 7, 10), projection_tenors=())
     snap, world = rates_vol_snapshot(
         SeedRegistry(3, "test"), SyntheticMarketConfig(), rates, VOLS,
@@ -693,20 +738,7 @@ def _ch2_state(n_ex):
     )
     basket = coterminal_swaptions(trade)
     keys = tuple(f"ch2_boot.TARGET.{i}" for i in range(len(basket)))
-    node = swaption_basket_node(
-        "ch2_boot",
-        template=CheyetteModel2F(
-            mean_reversion_1=jnp.asarray(0.5), mean_reversion_2=jnp.asarray(0.05),
-            volatility_1=jnp.asarray(0.008), volatility_ratio=jnp.asarray(0.8),
-            skew_1=jnp.asarray(0.2), skew_2=jnp.asarray(0.1), correlation=jnp.asarray(-0.6),
-        ),
-        basket=basket, cube_id=VOLS.cube_id,
-        transforms={"volatility_1": positive()},
-        fixed_fields={"mean_reversion_1": "CH2.K1", "mean_reversion_2": "CH2.K2",
-                      "skew_1": "CH2.B1", "skew_2": "CH2.B2", "correlation": "CH2.RHO",
-                      "volatility_ratio": "CH2.RATIO"},
-        target_keys=keys, mode="coterminal_bootstrap", method="pde", config=CH2_CFG,
-    )
+    node = _ch2_node(basket, keys)
     fixed = snap.fixed.with_values(
         {k: jnp.asarray(v) for k, v in CH2_FIXED.items()}
     ).with_values({k: jnp.asarray(0.0) for k in keys})
@@ -763,12 +795,8 @@ class TestCheyette2FBootstrap:
         rec = reconcile_quote_risk(adj, auto, rtol=1e-6, atol=1e-10)
         assert rec.ok, (rec.mismatched, rec.max_abs_diff)
 
-        def pv(q, p):
-            cal = calibrate_market(s["chain"], q, p)
-            model = s["node"].calibrate(q, cal.market, p).value
-            return price(s["trade"], model, cal.market, method="pde", config=CH2_CFG).price
-
-        pv = eqx.filter_jit(pv)
+        pv = _frozen_reval(s, lambda dcs: _ch2_node(s["basket"], s["target_keys"], dcs),
+                           CH2_CFG)
         q, p = s["quotes"], s["fixed"]
         for kind, key, h in [("q", "USD.SWPN.2Yx5Y.+0", 1e-5), ("p", "CH2.RATIO", 1e-4),
                              ("p", s["target_keys"][1], 1e-5)]:
@@ -780,7 +808,8 @@ class TestCheyette2FBootstrap:
                 got = float(adj.fixed[key])
             fd = float((up - dn) / (2 * h))
             assert abs(fd) > 0.0, key
-            np.testing.assert_allclose(got, fd, rtol=5e-4, err_msg=key)
+            # On the base fit's grids: observed <= 4.7e-6.
+            np.testing.assert_allclose(got, fd, rtol=5e-5, err_msg=key)
 
     @pytest.mark.slow
     def test_filter_vmap_over_trades_with_different_dates(self, ch2_small):

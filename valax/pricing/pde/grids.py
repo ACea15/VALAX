@@ -200,11 +200,18 @@ def centred_state_grid(
 
     The mesh for a **mean-reverting state variable** that starts at zero, such
     as the centred Ornstein-Uhlenbeck factor ``x`` in the Hull-White
-    decomposition ``r(t) = x(t) + alpha(t)``. Unlike the equity log-spot grid,
-    the domain is anchored at the origin rather than at a market quote, so
-    there is nothing to detach from autodiff: the read-off always happens at
-    ``x = 0`` (a fixed coordinate), and the only differentiable dependence on
-    the model parameters enters through ``std_dev``, which sizes the domain.
+    decomposition ``r(t) = x(t) + alpha(t)``. The domain is anchored at the
+    origin, where the price is read off, but its width is sized by
+    ``std_dev`` — a function of the model's volatility and mean reversion —
+    so it would stretch as those move, sliding nodes across the payoff's
+    exercise boundary in state space. ``std_dev`` is therefore **detached**
+    from autodiff (:func:`jax.lax.stop_gradient`), like every input that
+    places a grid: the nodes are unchanged, and the parameters stay live in
+    the operator, the terminal values and the events. Measured on a
+    Hull-White 2Y×5Y payer swaption struck at 3% against a 4.42% forward
+    (a = 5%, σ = 1%), smoothed payoff, 150 / 300 / 600 nodes: volga was
+    139.24 / 140.76 / 139.38 (exact 138.89, oscillating under refinement)
+    with the width live, and is 138.93 / 138.93 / 138.92 detached.
 
     Pass the state's terminal standard deviation for ``std_dev`` — for
     Hull-White, ``sqrt(sigma^2/(2a) (1 - e^{-2aT}))`` from
@@ -223,8 +230,41 @@ def centred_state_grid(
     Returns:
         A :class:`Grid1D` of ``n`` interior nodes symmetric about zero.
     """
-    w = half_width * std_dev
+    w = half_width * lax.stop_gradient(std_dev)
     return uniform_linear_grid(-w, w, n=n)
+
+
+def check_state_grid(grid, *, two_d: bool, name: str = "dynamic_config.grid"):
+    """Validate a state grid passed to a short-rate recipe.
+
+    The short-rate recipes read the price off at the origin of their state
+    (every factor, and the exact-``y`` accumulator, starts at zero), so each
+    axis must cover zero. Checks run on concrete values only, as in
+    :func:`check_grid_1d`.
+
+    Args:
+        grid: The grid passed in.
+        two_d: Whether the recipe solves on a :class:`Grid2D` (G2++,
+            two-factor and exact-``y`` Cheyette) rather than a
+            :class:`Grid1D` (Hull-White, one-factor Cheyette).
+        name: How to name the grid in error messages.
+
+    Returns:
+        ``grid``, unchanged.
+
+    Raises:
+        TypeError: If ``grid`` is not of the recipe's dimension.
+        ValueError: If an axis does not cover the origin or is not strictly
+            increasing.
+    """
+    origin = (0.0,)  # a Python float: concrete even inside a trace
+    if not two_d:
+        return check_grid_1d(grid, covers=origin, name=name)
+    if not isinstance(grid, Grid2D):
+        raise TypeError(f"{name} must be a Grid2D, got {type(grid).__name__}.")
+    check_grid_1d(grid.x, covers=origin, name=f"{name}.x")
+    check_grid_1d(grid.y, covers=origin, name=f"{name}.y")
+    return grid
 
 
 def sinh_concentrated_grid(

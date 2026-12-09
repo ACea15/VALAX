@@ -586,9 +586,10 @@ public kernel in its own right, not legacy.
   `x̃ = x − m(t)` (frozen-`y`), on `centred_state_grid` sized from the
   state's terminal standard deviation. Drift and diffusion are then
   time-independent (Hull-White, G2++ with constant σ), the state starts at the
-  origin — so the read-off point is fixed and needs no `stop_gradient`
-  scaffolding — and the curve dependence collapses into the deterministic
-  shift.
+  origin — so the read-off point is fixed — and the curve dependence
+  collapses into the deterministic shift. The grid's *width* depends on the
+  model (σ, the mean reversions), so `centred_state_grid` detaches it from
+  autodiff, and the recipes take a fixed grid as `dynamic_config`.
 - **Deterministic discount shifts.** Hull-White and Cheyette 1F put `α(t)`
   into a per-step operator stack. G2++ and the 2-D Cheyette recipes instead
   **factor out** the spatially-uniform `φ(t)`: with `V = D(t) W`, `W` solves a

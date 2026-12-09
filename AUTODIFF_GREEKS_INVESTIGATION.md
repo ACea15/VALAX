@@ -327,6 +327,44 @@ an explicit documented refusal.
 **Step 4 — Audit the suspects** in open question 2 with the harness, HW tree
 bucketed vega first (it feeds per-trade calibration risk).
 
+**Status 2026-12-06 — short-rate PDE grids done; open questions 2 (short-rate
+part) and 4 answered.** `centred_state_grid` detaches its std dev and
+`_exact_y_grid` its `ybar` / `ypeak`; prices bit-identical (63 route prices).
+Every short-rate recipe takes `dynamic_config` with a registered builder
+sharing `short_rate_horizon` with the recipe; `cheyette_exact_price` takes one
+(`cheyette_exact_dynamic_config`). Measured: HW 2Y×5Y payer (3% vs 4.42%
+forward) volga 139.24 / 140.76 / 139.38 → 138.93 / 138.93 / 138.92 (exact
+138.89) at 150 / 300 / 600 nodes; frozen-grid FD = AD to ≤ 4e-9 on HW, G2++,
+Cheyette 1F / 2F, moving-grid FD 1e-5 to 3e-3 off. Question 4: the
+recalibration-FD oracles must freeze every grid — the trade's and, for a PDE
+basket, the basket's: new `swaption_basket_node(dynamic_configs=)` +
+`basket_dynamic_configs`. Then FD = adjoint ≤ 5.3e-6 everywhere (HW, G2++,
+Cheyette per-trade, all bootstraps; up to 1.8e-3 with rebuilt grids; freezing
+only the Bermudan made Cheyette worse, 1.2e-3). Solver convergence was not
+disturbed (every fit converged; the frozen-grid fit at the base inputs lands
+within the stopping tolerance, Cheyette σ 1.6e-8, β 1.1e-6). Phase-4 golden:
+8 PDE-gradient entries re-captured (exactly the grid-sizing parameters).
+HW tree audit (`tests/test_greeks/test_short_rate_derivatives.py`): vega,
+∂/∂a right; cross within 1.1%; volga one point in the money 3.7% low and not
+converging — open (roadmap § 5.8 "Hull-White tree: level spacing moves with
+σ").
+
+**Status 2026-12-07 — Step 4 audit complete.** General HW tree
+(`price(method="lattice")`, 100 → 200 steps), σ(t) with buckets [0,1), [1,2),
+[2,3), [3,∞) = 1.2%, 0.9%, 1.1%, 1.0%, a = 5%; 3Y×5Y European payer (reference:
+Jamshidian with σ(t), by autodiff) and a Bermudan exercising 1–4Y into a swap
+ending 6Y (reference: autodiff of the PDE on a 1200×600 frozen grid), ATM and
+1 point ITM. Bucketed vegas within 0.53% (most ≤ 0.3%), ∂V/∂a within 0.12%,
+σ₀·a cross within 0.16%, autodiff = converged bump in every cell — so lattice
+calibration Jacobians are exact for their discrete map and bucketed risk is
+first-order accurate. Bucket volgas: ATM ≤ 0.74%; ITM 2.2–2.6% off and
+oscillating under refinement (European volga₂ −7.2% → +2.2%; Bermudan volga₁
++0.9% → −2.6%, volga₂ −9.1% → −2.6%). PDE frozen grid in the same cells:
+vegas ≤ 1.8e-4, volgas ≤ 3.2e-3. Conclusion: one open tree item (second
+order in σ), no first-order defect; Step 3 should cover the HW tree with the
+CRR tree. Script: the σ(t) cases of `/tmp/tree_audit.py` (not pinned in a
+test).
+
 **Step 5 — Monte Carlo second order.** Two independent changes, both needed:
 (a) make second derivatives *run*: exact GBM sampler with `lax.scan` (already
 on the fix list; also removes the Euler bias), and/or diffrax `DirectAdjoint`

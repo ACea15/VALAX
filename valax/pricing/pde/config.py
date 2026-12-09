@@ -154,8 +154,12 @@ class PDEDynamicConfig(eqx.Module):
         grid: The grid the recipe solves on — a
             :class:`~valax.pricing.pde.grids.Grid1D` (log-spot for the
             equity recipes, linear between the barrier and the far edge for
-            barriers) or a :class:`~valax.pricing.pde.grids.Grid2D`
-            (log-spot × variance for Heston). ``None``: built from the
+            barriers, the centred state for Hull-White and one-factor
+            Cheyette) or a :class:`~valax.pricing.pde.grids.Grid2D`
+            (log-spot × variance for Heston, the two centred factors for
+            G2++ and two-factor Cheyette, state × accumulator for
+            exact-``y`` Cheyette). A short-rate grid must contain the
+            origin, where the price is read off. ``None``: built from the
             inputs.
         vanilla_grid: The grid of a knock-in barrier's vanilla leg (priced
             by in/out parity as vanilla minus knock-out). ``None``: built
@@ -164,3 +168,20 @@ class PDEDynamicConfig(eqx.Module):
 
     grid: Grid1D | Grid2D | None = None
     vanilla_grid: Grid1D | None = None
+
+
+def given_grid(
+    dynamic_config: PDEDynamicConfig | None, field: str = "grid"
+) -> Grid1D | Grid2D | None:
+    """The grid passed in ``dynamic_config.<field>``, or ``None``.
+
+    Args:
+        dynamic_config: The recipe's dynamic config, or ``None``.
+        field: Which grid (``"grid"`` or ``"vanilla_grid"``).
+
+    Returns:
+        The grid to solve on, or ``None`` to build it from the inputs.
+    """
+    if dynamic_config is None:
+        return None
+    return getattr(dynamic_config, field)
