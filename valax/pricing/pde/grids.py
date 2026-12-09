@@ -234,7 +234,12 @@ def centred_state_grid(
     return uniform_linear_grid(-w, w, n=n)
 
 
-def check_state_grid(grid, *, two_d: bool, name: str = "dynamic_config.grid"):
+def check_state_grid(
+    grid: "Grid1D | Grid2D",
+    *,
+    two_d: bool,
+    name: str = "dynamic_config.grid",
+) -> "Grid1D | Grid2D":
     """Validate a state grid passed to a short-rate recipe.
 
     The short-rate recipes read the price off at the origin of their state

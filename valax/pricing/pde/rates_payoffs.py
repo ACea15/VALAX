@@ -143,8 +143,15 @@ _HORIZON = {
 }
 
 
+#: The instruments the short-rate PDE recipes price.
+ShortRateInstrument = (
+    FixedRateBond | CallableBond | PuttableBond | Swaption | Caplet | Cap
+    | BermudanSwaption | CMSSpreadSwap
+)
+
+
 def short_rate_horizon(
-    instrument, reference_date: Int[Array, ""]
+    instrument: ShortRateInstrument, reference_date: Int[Array, ""]
 ) -> Float[Array, ""]:
     """Time from the reference date to the last date a short-rate sweep models.
 
