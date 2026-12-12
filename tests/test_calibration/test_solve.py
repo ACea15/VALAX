@@ -84,6 +84,32 @@ def _price(theta):
     return jnp.sum(theta[:, 0] + theta[:, 1] ** 2)
 
 
+class TestStallDiagnostic:
+    """Trust-region solvers test convergence on accepted steps only; the
+    diagnostics say how long ago the last step was accepted."""
+
+    def test_recorded_per_node(self):
+        res = _batched(_quotes(), jnp.asarray(1.0))
+        since = np.asarray(res.diagnostics.extras["steps_since_acceptance"])
+        assert since.shape == (3,)
+        assert np.all((since >= 0) & (since <= np.asarray(res.diagnostics.n_steps)))
+
+    def test_out_of_steps_while_progressing_is_named(self):
+        q = _quotes()[0]
+        res = solve_level(
+            "short", "least_squares",
+            lambda th, inp: _node_residual(th, (inp.quotes, inp.upstream)),
+            jnp.array([1.0, 0.0]), LevelInputs(quotes=q, upstream=1.0), _assemble,
+            SolverSettings(method="levenberg_marquardt", rtol=1e-12, atol=1e-12,
+                           max_steps=2),
+        )
+        assert not bool(res.diagnostics.converged)
+        with pytest.raises(CalibrationError,
+                           match=r"steps since the last accepted step = \d+ "
+                                 r"\(still progressing\)"):
+            res.check()
+
+
 class TestBatchedLevel:
     def test_converges_per_node(self):
         res = _batched(_quotes(), jnp.asarray(1.0))

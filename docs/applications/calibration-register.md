@@ -129,7 +129,7 @@ These apply to every entry below unless the entry says otherwise.
 | **Fits / holds fixed** | α, ρ, ν always; β **held fixed at 0.5 by default** in every SABR entry point (`calibrate_sabr`, `calibrate_sabr_surface`, `build_sabr_caplet_surface`, the swaption cube and the chain nodes; the node can also read it from a `beta_key` fixed input); `fixed_beta=None` calibrates it, `0.0` for normal-backbone rates smiles. Seeds: α from the median vol, ρ −0.2, ν 0.3 (`calibrate_sabr`) / 0.4 (node). |
 | **Targets & objective** | `least_squares`, absolute implied-vol residual, weights one. The node fits all expiries in one joint solve. |
 | **Engine & provenance** | Hagan lognormal (or normal via `vol_fn`); no provenance. |
-| **Settings** | `FIT_SETTINGS` (Levenberg-Marquardt, 1e-8). |
+| **Settings** | `FIT_SETTINGS` (Levenberg-Marquardt, 1e-8, 512 steps). The step cap doubles as an identifiability alarm: measured at 2048 steps, the single-smile Heston fit "converged" at κ 20.7, ξ 10.0 and the stale-cap optionlet fits of example 16 converged onto a jagged term structure, so the default stays 512 and only the [swaption cube](#swaption-cube) gets more (`CUBE_SETTINGS`). A failure names the steps since the solver last accepted a step: near the step count, it sat at its optimum rejecting every step (Levenberg-Marquardt tests convergence on accepted steps only); small, it ran out of steps while progressing. |
 | **Market inputs** | Scalar forward and expiry (`calibrate_sabr`); the node computes forwards from the market (`equity_forward`). |
 | **Assumptions** | Hagan's asymptotic formula is accurate at the quoted strikes/expiries; the quote convention matches `vol_fn` (lognormal vs normal). |
 | **Limitations** | β and α are poorly jointly identified: freeing β costs ~260× in conditioning ([calibration guide § 8](../guide/calibration.md#8-is-the-fit-trustworthy-conditioning-at-every-level)). Fitting normal quotes with the lognormal formula gives a small residual and wrong parameters ([pitfall 01](https://github.com/ACea15/VALAX/blob/main/examples/pitfalls/01_sabr_vol_convention_mismatch.py)). Fixing β at 0.5 is a modelling choice (the backbone); a smile whose backbone is clearly different (e.g. normal rates, β ≈ 0) must pass its own β. |
@@ -177,7 +177,7 @@ These apply to every entry below unless the entry says otherwise.
 | **Settings** | `FIT_SETTINGS`. |
 | **Market inputs** | Loose scalars (X-6). |
 | **Assumptions** | The basket's expiries pin κ, ξ, v0 jointly; no Feller constraint. |
-| **Limitations** | On a single smile κ, ξ and v0 lie in a flat valley: on example 17's SABR market the five-parameter 1Y-only fit does not converge in 512 steps (κ 8.87, ξ 4.29, 0.5Y IV error 1243 bp), whereas two expiries converge in 27 steps (κ 1.39, ξ 1.06; 23 / 13 bp) and two expiries with κ fixed in 11. Unweighted price residuals over-weight expensive options (X-3). |
+| **Limitations** | On a single smile κ, ξ and v0 lie in a flat valley: on example 17's SABR market the five-parameter 1Y-only fit does not converge in 512 steps (κ 8.87, ξ 4.29, 0.5Y IV error 1243 bp; given 2048 steps it "converges" after 1832, at κ 20.67, ξ 9.96 — further down the valley, not an answer), whereas two expiries converge in 27 steps (κ 1.39, ξ 1.06; 23 / 13 bp) and two expiries with κ fixed in 11. Unweighted price residuals over-weight expensive options (X-3). |
 | **Validation** | `tests/test_calibration/test_heston_calibration.py` (COS round trip v0/θ 1e-6, κ/ξ 1e-4; non-convergence reported; fixed parameters respected and reported; multi-expiry converges where single-expiry does not). |
 | **Improve** | Vol-space (vega-weighted) residuals and an optional Feller penalty (open). How-to: [calibration guide § 4](../guide/calibration.md#4-heston-stochastic-vol-calibration). |
 
@@ -221,10 +221,10 @@ These apply to every entry below unless the entry says otherwise.
 | **Fits / holds fixed** | SABR per (expiry, tenor) cell; β fixed at 0.5 by default (`_from_curves`, `_from_graph`, `swaption_cube_node`); pass `0.0` for normal-backbone quotes, `None` to fit it. |
 | **Targets & objective** | Batched `least_squares` (labels `"5Yx10Y"`), absolute vol residual, weights one; ATM-offset quotes become strikes $F + \Delta$. |
 | **Engine & provenance** | Hagan lognormal or shifted-normal (synthetic universe: normal vols, shift 3%, β 0). |
-| **Settings** | `FIT_SETTINGS`. |
+| **Settings** | `CUBE_SETTINGS` (Levenberg-Marquardt, 1e-8, 2048 steps): `FIT_SETTINGS` with four times the step budget, safe here because a cell's three parameters (α, ρ, ν) are well identified (condition number ~1e4), unlike the flat valleys the 512-step cap is meant to flag. |
 | **Market inputs** | Discount + projection curves; each cell's forward and annuity are **recomputed from the curves** inside the level, so the cube carries curve risk. |
 | **Assumptions** | Parameters and forwards interpolated bilinearly in (expiry, tenor), flat outside the grid; dynamics as declared by `quote_form` (sticky strike / moneyness; SABR backbone never implicit). |
-| **Limitations** | Strike is never tabulated (the smile is the SABR formula); interpolation is not arbitrage-aware. |
+| **Limitations** | Strike is never tabulated (the smile is the SABR formula); interpolation is not arbitrage-aware. **Convergence is platform-sensitive at the margin:** the vol-surfaces guide's 6×6 cube (`rates_vol_snapshot`, seed 7, 0.5 vol-bp noise) converges on every node in ≤ 44 steps on Apple ARM (3Y×10Y in 21, residual 9e-6, condition number 1e4, with JAX 0.9.2 and 0.12.1 alike), but its 3Y×10Y node ran out of 512 steps on a Linux x86 CI runner, with the same max\|residual\| over the cube (1.026e-4). The failed run did not record whether the solver was still progressing or rejecting every step at its optimum; a failure now reports it. |
 | **Validation** | `tests/test_surfaces/test_swaption_cube.py` (node round trip < 1e-8); `test_rates_vol_nodes.py` (noise-free α ≤ 1e-10, ρ/ν ≤ 1e-8). |
 | **Improve** | How-to: [vol surfaces § swaption cube](../guide/vol-surfaces.md#swaption-cube-curve-aware-calibration). |
 

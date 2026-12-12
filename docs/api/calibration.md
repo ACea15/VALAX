@@ -45,6 +45,7 @@ uses when `settings=None`):
 |---|---|---|
 | `valax.calibration.settings.EXACT_SETTINGS` | Newton, `1e-10` | exact (root) levels: curve bootstraps, implied-vol inversions |
 | `valax.calibration.settings.FIT_SETTINGS` | Levenberg–Marquardt, `1e-8`, 512 steps | least-squares smile / surface fits (SABR, SVI, Heston) |
+| `valax.calibration.settings.CUBE_SETTINGS` | Levenberg–Marquardt, `1e-8`, 2048 steps | the swaption cube (`swaption_cube_node`, `calibrate_swaption_cube_from_curves`) |
 | [`BASKET_SETTINGS`](#valax.calibration.basket.BASKET_SETTINGS) | BFGS, `1e-12` | Hull–White, G2++ basket fits |
 | [`CHEYETTE_SETTINGS`](#valax.calibration.cheyette.CHEYETTE_SETTINGS) | BFGS, `1e-10` | Cheyette 1F / 2F PDE fits |
 | [`STRIP_SETTINGS`](surfaces.md#valax.surfaces.caplet_stripping.STRIP_SETTINGS) | Newton, `1e-12` | caplet stripping (per bucket) |
@@ -54,6 +55,8 @@ uses when `settings=None`):
 ::: valax.calibration.settings.EXACT_SETTINGS
 
 ::: valax.calibration.settings.FIT_SETTINGS
+
+::: valax.calibration.settings.CUBE_SETTINGS
 
 ### Levels and results
 

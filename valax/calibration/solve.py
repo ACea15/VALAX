@@ -99,6 +99,7 @@ def solve_level(
         # distance from the initial guess still singles out an off-market
         # one (see CalibrationResult.failed_labels). One residual evaluation.
         diagnostics = dataclasses.replace(diagnostics, extras={
+            **diagnostics.extras,
             "initial_residuals": jax.lax.stop_gradient(
                 jnp.ravel(residual_fn(theta0, inputs))
             ),

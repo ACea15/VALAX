@@ -48,7 +48,7 @@ from valax.pricing.analytic.swaptions import swaption_forward_and_annuity
 from valax.calibration.level import LevelInputs
 from valax.calibration.result import CalibrationResult
 from valax.calibration.sabr import sabr_batch_level, sabr_vol_fn
-from valax.calibration.settings import SolverSettings
+from valax.calibration.settings import CUBE_SETTINGS, SolverSettings
 from valax.calibration.solve import period_label, stack_slices
 from valax.surfaces._interp import bilinear_2d
 from valax.surfaces.dynamics import (
@@ -456,7 +456,8 @@ def swaption_cube_level(
             ``quote_form``).
         is_normal: Normal (Bachelier) quotes if True, else lognormal.
         shift: Displacement of the normal expansion.
-        settings: Per-node solver settings.
+        settings: Per-node solver settings; defaults to
+            :data:`~valax.calibration.settings.CUBE_SETTINGS`.
 
     Returns:
         The :class:`~valax.calibration.result.CalibrationResult`; the fitted
@@ -516,7 +517,7 @@ def swaption_cube_level(
         fit_beta=fit_beta,
         vol_fn=sabr_vol_fn(is_normal, shift),
         is_normal=is_normal,
-        settings=settings,
+        settings=CUBE_SETTINGS if settings is None else settings,
     )
 
 
@@ -593,7 +594,7 @@ def calibrate_swaption_cube_from_curves(
             ``None`` calibrates it per node.
         weights_per_node: Optional nested ``[i][j]`` per-strike weights.
         settings: Per-node solver settings; defaults to
-            :data:`~valax.calibration.settings.FIT_SETTINGS`.
+            :data:`~valax.calibration.settings.CUBE_SETTINGS`.
         name: Level name used in diagnostics.
 
     Returns:

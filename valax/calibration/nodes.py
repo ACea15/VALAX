@@ -507,7 +507,8 @@ def swaption_cube_node(
         beta_key: Fixed-input identifier for beta (overrides ``beta``); its
             sensitivity is reported.
         weights_per_node: Optional nested per-strike weights.
-        settings: Per-cell solver settings.
+        settings: Per-cell solver settings; defaults to
+            :data:`~valax.calibration.settings.CUBE_SETTINGS`.
         name: Node name; defaults to ``surface_id``.
 
     Returns:

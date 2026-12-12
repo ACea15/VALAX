@@ -79,9 +79,25 @@ EXACT_SETTINGS = SolverSettings(method="newton", rtol=1e-10, atol=1e-10)
 #: Looser than :data:`EXACT_SETTINGS` on purpose: a fit's residual does not
 #: vanish, and price-based fits (Fourier / numerical pricers) have a noise
 #: floor near 1e-10 that a tighter step tolerance cannot get under — the
-#: solver would report non-convergence at a perfectly good optimum.
+#: solver would report non-convergence at a perfectly good optimum. The step
+#: cap is also an **identifiability alarm**: a fit drifting along a flat
+#: direction of its objective exhausts it and fails loudly. Measured at 2048
+#: steps instead, a five-parameter Heston fit to one smile "converged" after
+#: 1832 steps at κ 20.7, ξ 10.0 (meaningless), and SABR fits to a stale cap
+#: strip converged onto a jagged term structure. Raise it per level only where
+#: the fit is known to be well posed (:data:`CUBE_SETTINGS`).
 FIT_SETTINGS = SolverSettings(
     method="levenberg_marquardt", rtol=1e-8, atol=1e-8, max_steps=512
+)
+
+#: Default settings of the swaption-cube level: :data:`FIT_SETTINGS` with a
+#: larger step budget. A cube cell fits three SABR parameters (α, ρ, ν; β
+#: fixed) to its strike quotes — well posed (condition number ~1e4 on the
+#: synthetic cube), so a larger budget cannot hide an identifiability
+#: problem. A cell that converges in ~20 steps on Apple ARM ran out of 512 on
+#: a Linux x86 CI runner (vol-surfaces guide cube, 3Y×10Y, 2026-12).
+CUBE_SETTINGS = SolverSettings(
+    method="levenberg_marquardt", rtol=1e-8, atol=1e-8, max_steps=2048
 )
 
 
@@ -191,6 +207,7 @@ def run_solver(
 
 __all__ = [
     "EXACT_SETTINGS",
+    "CUBE_SETTINGS",
     "FIT_SETTINGS",
     "PROBLEMS",
     "SolverSettings",

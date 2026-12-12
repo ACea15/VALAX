@@ -177,7 +177,12 @@ class CalibrationDiagnostics(eqx.Module):
             ``"root_cause"`` (bool, shaped like ``converged``) is understood
             by :meth:`CalibrationResult.root_cause_labels`: a sequential solve
             (a cap strip) marks the node whose *own* solve failed first, as
-            opposed to the later nodes that inherit its failure.
+            opposed to the later nodes that inherit its failure. The key
+            ``"steps_since_acceptance"`` (int, shaped like ``converged``),
+            set by the trust-region solvers, counts the steps since the
+            last accepted one: near ``n_steps`` on a failed node, the solver
+            sat at its optimum rejecting every step; small, it was still
+            progressing and ran out of ``max_steps``.
     """
 
     residuals: Float[Array, "*nodes n_residuals"]
@@ -207,6 +212,14 @@ def diagnostics_from_solution(
     residuals = jnp.atleast_1d(jnp.asarray(residuals))
     n_steps = solution.stats.get("num_steps", jnp.asarray(-1))
     max_abs = jnp.max(jnp.abs(residuals))
+    extras = {}
+    # Trust-region solvers (Levenberg-Marquardt, dogleg) test for
+    # convergence on accepted steps only, so a fit can sit at its optimum
+    # rejecting every step until ``max_steps``. Recording how long ago the
+    # last step was accepted tells that stall from a fit still progressing.
+    since = getattr(getattr(solution, "state", None), "num_steps_since_acceptance", None)
+    if since is not None:
+        extras["steps_since_acceptance"] = jnp.asarray(since, dtype=jnp.int32)
     return CalibrationDiagnostics(
         residuals=residuals,
         max_abs_residual=max_abs,
@@ -215,6 +228,7 @@ def diagnostics_from_solution(
         # A non-finite residual is never a solution, whatever the solver says.
         converged=(solution.result == optx.RESULTS.successful)
         & jnp.isfinite(max_abs),
+        extras=extras,
     )
 
 
@@ -566,6 +580,22 @@ class CalibrationResult(eqx.Module):
             )
         return where
 
+    def _stall_note(self) -> str:
+        """``steps since the last accepted step`` on the failed nodes, if known."""
+        extras = self.diagnostics.extras
+        since = extras.get("steps_since_acceptance") if isinstance(extras, dict) else None
+        if since is None:
+            return ""
+        since = np.asarray(since)
+        failed = ~np.asarray(self.diagnostics.converged)
+        if since.shape == failed.shape and failed.any():
+            since = since[failed]
+        worst = int(np.max(since))
+        kind = ("rejecting every step at its optimum"
+                if worst >= 0.5 * int(jnp.max(self.diagnostics.n_steps))
+                else "still progressing")
+        return f", steps since the last accepted step = {worst} ({kind})"
+
     def check(
         self,
         *,
@@ -600,8 +630,8 @@ class CalibrationResult(eqx.Module):
             raise CalibrationError(
                 f"{self.name}: {self.problem} level did not converge{where} "
                 f"(max|residual| = {float(jnp.max(diag.max_abs_residual)):.3e}, "
-                f"steps = {int(jnp.max(diag.n_steps))}, "
-                f"settings = {self.settings})."
+                f"steps = {int(jnp.max(diag.n_steps))}"
+                f"{self._stall_note()}, settings = {self.settings})."
             )
         if max_residual is not None:
             worst = float(jnp.max(diag.max_abs_residual))

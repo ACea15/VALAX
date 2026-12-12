@@ -8,6 +8,7 @@ being migrated onto it.
 """
 
 from valax.calibration.settings import (
+    CUBE_SETTINGS,
     EXACT_SETTINGS,
     FIT_SETTINGS,
     PROBLEMS,
